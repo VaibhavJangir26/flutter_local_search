@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:isolate';
+
 import '../analyzer/text_analyzer.dart';
 import '../index/bm25f_scorer.dart';
 import '../index/inverted_index.dart';
+import '../models/search_cancellation.dart';
+import '../models/search_response.dart';
 import '../storage/sqlite_storage.dart';
 import 'search_core.dart';
 
@@ -34,15 +37,31 @@ class _WorkerCommand {
   });
 }
 
+class _IndexBatchPayload {
+  final List<RawDocumentInput> inputs;
+  final bool skipUnchanged;
+
+  const _IndexBatchPayload(this.inputs, this.skipUnchanged);
+}
+
+class _MetadataEntryPayload {
+  final String key;
+  final String value;
+
+  const _MetadataEntryPayload(this.key, this.value);
+}
+
 class _WorkerResponse {
   final int id;
   final dynamic result;
   final String? error;
+  final bool isCancelledError;
 
   const _WorkerResponse({
     required this.id,
     this.result,
     this.error,
+    this.isCancelledError = false,
   });
 }
 
@@ -77,8 +96,10 @@ class IsolateWorker {
     _responsePort!.listen((message) {
       if (message is _WorkerResponse) {
         final completer = _pending.remove(message.id);
-        if (completer == null) return;
-        if (message.error != null) {
+        if (completer == null || completer.isCompleted) return;
+        if (message.isCancelledError) {
+          completer.completeError(const SearchCancelledException());
+        } else if (message.error != null) {
           completer.completeError(StateError(message.error!));
         } else {
           completer.complete(message.result);
@@ -115,34 +136,99 @@ class IsolateWorker {
     final completer = Completer<T>();
     _pending[id] = completer;
 
-    _commandPort!.send(_WorkerCommand(
-      id: id,
-      action: action,
-      payload: payload,
-      replyPort: _responsePort!.sendPort,
-    ));
+    _commandPort!.send(
+      _WorkerCommand(
+        id: id,
+        action: action,
+        payload: payload,
+        replyPort: _responsePort!.sendPort,
+      ),
+    );
 
     return completer.future;
   }
 
   /// Indexes documents on the background isolate inside a single SQLite transaction.
-  Future<void> indexBatch(List<RawDocumentInput> inputs) {
-    return _send<void>('indexBatch', inputs);
+  Future<BatchIndexReport> indexBatch(
+    List<RawDocumentInput> inputs, {
+    bool skipUnchanged = false,
+  }) {
+    return _send<BatchIndexReport>(
+      'indexBatch',
+      _IndexBatchPayload(inputs, skipUnchanged),
+    );
   }
 
   /// Removes a document on the background isolate.
-  Future<void> remove(String docId) {
-    return _send<void>('remove', docId);
-  }
+  Future<void> remove(String docId) => _send<void>('remove', docId);
+
+  /// Removes multiple documents on the background isolate in one transaction.
+  Future<void> removeBatch(List<String> docIds) =>
+      _send<void>('removeBatch', docIds);
+
+  /// Persists a metadata key on the worker's SQLite database.
+  Future<void> saveMetadata(String key, String value) =>
+      _send<void>('saveMetadata', _MetadataEntryPayload(key, value));
+
+  /// Reads a metadata key from the worker's SQLite database.
+  Future<String?> getMetadata(String key) => _send<String?>('getMetadata', key);
+
+  /// Deletes a metadata key from the worker's SQLite database.
+  Future<void> deleteMetadata(String key) => _send<void>('deleteMetadata', key);
 
   /// Clears the entire index on the background isolate.
-  Future<void> clear() {
-    return _send<void>('clear', null);
-  }
+  Future<void> clear() => _send<void>('clear', null);
 
-  /// Executes a search query on the background isolate.
-  Future<RawSearchResult> search(RawSearchRequest request) {
-    return _send<RawSearchResult>('search', request);
+  /// Executes a search query on the background isolate with cooperative cancellation.
+  Future<RawSearchResult> search(
+    RawSearchRequest request, {
+    SearchCancellationToken? cancellationToken,
+  }) async {
+    cancellationToken?.throwIfCancelled();
+    if (!isRunning) {
+      throw StateError('IsolateWorker is not started.');
+    }
+
+    final id = _nextId++;
+    final completer = Completer<RawSearchResult>();
+    _pending[id] = completer;
+
+    void onCancel() {
+      if (!completer.isCompleted) {
+        _pending.remove(id);
+        completer.completeError(const SearchCancelledException());
+      }
+      _commandPort?.send(
+        _WorkerCommand(
+          id: id,
+          action: 'cancelSearch',
+          payload: id,
+          replyPort: _responsePort!.sendPort,
+        ),
+      );
+    }
+
+    cancellationToken?.addListener(onCancel);
+
+    if (completer.isCompleted) {
+      cancellationToken?.removeListener(onCancel);
+      return completer.future;
+    }
+
+    _commandPort!.send(
+      _WorkerCommand(
+        id: id,
+        action: 'search',
+        payload: request,
+        replyPort: _responsePort!.sendPort,
+      ),
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      cancellationToken?.removeListener(onCancel);
+    }
   }
 
   /// Closes the worker's SQLite connection and terminates the isolate cleanly.
@@ -186,33 +272,74 @@ class IsolateWorker {
     final commandPort = ReceivePort();
     config.replyPort.send(commandPort.sendPort);
 
-    await for (final message in commandPort) {
-      if (message is! _WorkerCommand) continue;
+    final cancelledSearchIds = <int>{};
+    Future<void> serialQueue = Future<void>.value();
+    bool closed = false;
 
-      try {
-        dynamic result;
-        switch (message.action) {
-          case 'indexBatch':
-            await executor.indexBatch(message.payload as List<RawDocumentInput>);
-          case 'remove':
-            await executor.remove(message.payload as String);
-          case 'clear':
-            await executor.clear();
-          case 'search':
-            result = await executor.executeSearch(message.payload as RawSearchRequest);
-          case 'close':
-            await storage.close();
-            message.replyPort.send(_WorkerResponse(id: message.id));
-            commandPort.close();
-            return;
-        }
-        message.replyPort.send(_WorkerResponse(id: message.id, result: result));
-      } catch (e) {
-        message.replyPort.send(_WorkerResponse(
-          id: message.id,
-          error: e.toString(),
-        ));
+    commandPort.listen((message) {
+      if (message is! _WorkerCommand || closed) return;
+
+      // Handle cancellation immediately without waiting behind queued queries.
+      if (message.action == 'cancelSearch') {
+        cancelledSearchIds.add(message.payload as int);
+        return;
       }
-    }
+
+      serialQueue = serialQueue.then((_) async {
+        if (closed) return;
+        try {
+          dynamic result;
+          switch (message.action) {
+            case 'indexBatch':
+              final p = message.payload as _IndexBatchPayload;
+              result = await executor.indexBatch(
+                p.inputs,
+                skipUnchanged: p.skipUnchanged,
+              );
+            case 'remove':
+              await executor.remove(message.payload as String);
+            case 'removeBatch':
+              await executor.removeBatch(message.payload as List<String>);
+            case 'saveMetadata':
+              final p = message.payload as _MetadataEntryPayload;
+              await executor.saveMetadata(p.key, p.value);
+            case 'getMetadata':
+              result = await executor.getMetadata(message.payload as String);
+            case 'deleteMetadata':
+              await executor.deleteMetadata(message.payload as String);
+            case 'clear':
+              await executor.clear();
+            case 'search':
+              final reqId = message.id;
+              if (cancelledSearchIds.remove(reqId)) {
+                throw const SearchCancelledException();
+              }
+              result = await executor.executeSearch(
+                message.payload as RawSearchRequest,
+                isCancelled: () => cancelledSearchIds.contains(reqId),
+              );
+              cancelledSearchIds.remove(reqId);
+            case 'close':
+              closed = true;
+              await storage.close();
+              message.replyPort.send(_WorkerResponse(id: message.id));
+              commandPort.close();
+              return;
+          }
+          message.replyPort.send(
+            _WorkerResponse(id: message.id, result: result),
+          );
+        } on SearchCancelledException {
+          cancelledSearchIds.remove(message.id);
+          message.replyPort.send(
+            _WorkerResponse(id: message.id, isCancelledError: true),
+          );
+        } catch (e) {
+          message.replyPort.send(
+            _WorkerResponse(id: message.id, error: e.toString()),
+          );
+        }
+      });
+    });
   }
 }

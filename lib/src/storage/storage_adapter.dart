@@ -15,6 +15,9 @@ abstract class StorageAdapter {
   /// Saves a key-value metadata entry (e.g., field weights or schema version).
   Future<void> saveMetadata(String key, String value);
 
+  /// Deletes a metadata entry by key.
+  Future<void> deleteMetadata(String key);
+
   /// Retrieves a metadata value by key.
   Future<String?> getMetadata(String key);
 
@@ -28,6 +31,12 @@ abstract class StorageAdapter {
   /// Deletes a document by ID and removes its corresponding postings and facets.
   Future<void> deleteDocument(String docId);
 
+  /// Deletes multiple documents by ID in a single atomic transaction.
+  Future<void> deleteDocuments(List<String> docIds);
+
+  /// Retrieves stored content hashes for the given [docIds] (avoids loading payloads).
+  Future<Map<String, String>> getDocumentHashes(List<String> docIds);
+
   /// Retrieves a document by its ID.
   Future<DocumentRecord?> getDocument(String docId);
 
@@ -35,10 +44,15 @@ abstract class StorageAdapter {
   Future<List<DocumentRecord>> getDocuments(List<String> docIds);
 
   /// Retrieves only field token lengths for the given [docIds] (avoids fetching payloads).
-  Future<Map<String, Map<String, int>>> getDocumentFieldLengths(List<String> docIds);
+  Future<Map<String, Map<String, int>>> getDocumentFieldLengths(
+    List<String> docIds,
+  );
 
   /// Retrieves postings for a specific normalized term.
-  Future<List<PostingRecord>> getPostingsForTerm(String term, {bool includePositions = true});
+  Future<List<PostingRecord>> getPostingsForTerm(
+    String term, {
+    bool includePositions = true,
+  });
 
   /// Retrieves postings for multiple normalized terms.
   Future<List<PostingRecord>> getPostingsForTerms(

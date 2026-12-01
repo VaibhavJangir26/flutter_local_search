@@ -49,11 +49,9 @@ class InvertedIndexBuilder {
         } else if (field.isFacetable) {
           final strVal = field.value.toString();
           structured[fieldName] = strVal;
-          facets.add(FacetRecord(
-            field: fieldName,
-            value: strVal,
-            docId: input.docId,
-          ));
+          facets.add(
+            FacetRecord(field: fieldName, value: strVal, docId: input.docId),
+          );
         }
 
         if (field.isTextual) {
@@ -67,23 +65,28 @@ class InvertedIndexBuilder {
           }
 
           for (final tp in termPositions.entries) {
-            postings.add(PostingRecord(
-              term: tp.key,
-              docId: input.docId,
-              field: fieldName,
-              termFrequency: tp.value.length,
-              positions: tp.value,
-            ));
+            postings.add(
+              PostingRecord(
+                term: tp.key,
+                docId: input.docId,
+                field: fieldName,
+                termFrequency: tp.value.length,
+                positions: tp.value,
+              ),
+            );
           }
         }
       }
 
-      documents.add(DocumentRecord(
-        docId: input.docId,
-        payloadJson: input.payloadJson,
-        structuredData: structured,
-        fieldLengths: fieldLengths,
-      ));
+      documents.add(
+        DocumentRecord(
+          docId: input.docId,
+          payloadJson: input.payloadJson,
+          structuredData: structured,
+          fieldLengths: fieldLengths,
+          contentHash: input.computeContentHash(),
+        ),
+      );
     }
 
     return BuiltIndexBatch(
@@ -117,5 +120,33 @@ class RawDocumentInput {
       payloadJson: jsonEncode(jsonMap),
       fields: fields,
     );
+  }
+
+  /// Computes a deterministic 64-bit hybrid hash across payload and indexed field definitions
+  /// so unchanged documents can be skipped during incremental updates.
+  String computeContentHash() {
+    int fnv = 0x811c9dc5;
+    int djb2 = 5381;
+
+    void feed(String s) {
+      for (int i = 0; i < s.length; i++) {
+        final c = s.codeUnitAt(i);
+        fnv ^= c;
+        fnv = (fnv * 0x01000193) & 0xFFFFFFFF;
+        djb2 = ((djb2 << 5) + djb2 + c) & 0xFFFFFFFF;
+      }
+      fnv ^= 0x1F;
+      djb2 = ((djb2 << 5) + djb2 + 0x1F) & 0xFFFFFFFF;
+    }
+
+    feed(docId);
+    feed(payloadJson);
+    final sortedKeys = fields.keys.toList()..sort();
+    for (final key in sortedKeys) {
+      final f = fields[key]!;
+      feed('$key:${f.type.index}:${f.weight}:${f.value}');
+    }
+
+    return '${fnv.toRadixString(16)}_${djb2.toRadixString(16)}_${payloadJson.length}';
   }
 }

@@ -53,7 +53,8 @@ class SqliteStorage implements StorageAdapter {
         doc_id TEXT PRIMARY KEY,
         payload_json TEXT NOT NULL,
         structured_json TEXT NOT NULL,
-        field_lengths_json TEXT NOT NULL
+        field_lengths_json TEXT NOT NULL,
+        content_hash TEXT
       );
 
       CREATE TABLE IF NOT EXISTS terms (
@@ -93,6 +94,13 @@ class SqliteStorage implements StorageAdapter {
         value TEXT NOT NULL
       );
     ''');
+
+    // Non-destructive migration for databases created prior to v0.2.0
+    final cols = _db!.select('PRAGMA table_info(documents);');
+    final hasContentHash = cols.any((row) => row['name'] == 'content_hash');
+    if (!hasContentHash) {
+      _db!.execute('ALTER TABLE documents ADD COLUMN content_hash TEXT;');
+    }
   }
 
   @override
@@ -129,14 +137,23 @@ class SqliteStorage implements StorageAdapter {
   }
 
   @override
+  Future<void> deleteMetadata(String key) async {
+    db.execute('DELETE FROM index_meta WHERE key = ?;', [key]);
+  }
+
+  @override
   Future<String?> getMetadata(String key) async {
-    final rows = db.select('SELECT value FROM index_meta WHERE key = ?;', [key]);
+    final rows = db.select('SELECT value FROM index_meta WHERE key = ?;', [
+      key,
+    ]);
     if (rows.isEmpty) return null;
     return rows.first['value'] as String;
   }
 
   int _readTotalDocsSync() {
-    final rows = db.select('SELECT value FROM index_meta WHERE key = ?;', [_metaTotalDocsKey]);
+    final rows = db.select('SELECT value FROM index_meta WHERE key = ?;', [
+      _metaTotalDocsKey,
+    ]);
     if (rows.isNotEmpty) {
       return int.tryParse(rows.first['value'] as String) ?? 0;
     }
@@ -145,15 +162,20 @@ class SqliteStorage implements StorageAdapter {
   }
 
   Map<String, int> _readFieldTotalsSync() {
-    final rows = db.select('SELECT value FROM index_meta WHERE key = ?;', [_metaFieldTotalsKey]);
+    final rows = db.select('SELECT value FROM index_meta WHERE key = ?;', [
+      _metaFieldTotalsKey,
+    ]);
     if (rows.isNotEmpty) {
-      final decoded = jsonDecode(rows.first['value'] as String) as Map<String, dynamic>;
+      final decoded =
+          jsonDecode(rows.first['value'] as String) as Map<String, dynamic>;
       return decoded.map((k, v) => MapEntry(k, v as int));
     }
     final docRows = db.select('SELECT field_lengths_json FROM documents;');
     final totals = <String, int>{};
     for (final row in docRows) {
-      final json = jsonDecode(row['field_lengths_json'] as String) as Map<String, dynamic>;
+      final json =
+          jsonDecode(row['field_lengths_json'] as String)
+              as Map<String, dynamic>;
       for (final entry in json.entries) {
         totals[entry.key] = (totals[entry.key] ?? 0) + (entry.value as int);
       }
@@ -191,7 +213,9 @@ class SqliteStorage implements StorageAdapter {
         for (int i = 0; i < docIds.length; i += _sqliteChunkSize) {
           final chunk = docIds.sublist(
             i,
-            (i + _sqliteChunkSize > docIds.length) ? docIds.length : i + _sqliteChunkSize,
+            (i + _sqliteChunkSize > docIds.length)
+                ? docIds.length
+                : i + _sqliteChunkSize,
           );
           final placeholders = List.filled(chunk.length, '?').join(',');
 
@@ -202,7 +226,9 @@ class SqliteStorage implements StorageAdapter {
           );
           for (final row in oldDocs) {
             totalDocs--;
-            final oldLengths = jsonDecode(row['field_lengths_json'] as String) as Map<String, dynamic>;
+            final oldLengths =
+                jsonDecode(row['field_lengths_json'] as String)
+                    as Map<String, dynamic>;
             for (final entry in oldLengths.entries) {
               final next = (fieldTotals[entry.key] ?? 0) - (entry.value as int);
               if (next <= 0) {
@@ -223,14 +249,17 @@ class SqliteStorage implements StorageAdapter {
           }
 
           // Delete old documents (cascades to postings and facets)
-          db.execute('DELETE FROM documents WHERE doc_id IN ($placeholders);', chunk);
+          db.execute(
+            'DELETE FROM documents WHERE doc_id IN ($placeholders);',
+            chunk,
+          );
         }
       }
 
       // 2. Insert new documents and update totals
       final insertDocStmt = db.prepare('''
-        INSERT INTO documents(doc_id, payload_json, structured_json, field_lengths_json)
-        VALUES(?, ?, ?, ?);
+        INSERT INTO documents(doc_id, payload_json, structured_json, field_lengths_json, content_hash)
+        VALUES(?, ?, ?, ?, ?);
       ''');
       for (final doc in documents) {
         totalDocs++;
@@ -242,6 +271,7 @@ class SqliteStorage implements StorageAdapter {
           doc.payloadJson,
           jsonEncode(doc.structuredData),
           jsonEncode(doc.fieldLengths),
+          doc.contentHash,
         ]);
       }
       insertDocStmt.close();
@@ -265,7 +295,9 @@ class SqliteStorage implements StorageAdapter {
         for (int i = 0; i < termsList.length; i += _sqliteChunkSize) {
           final chunk = termsList.sublist(
             i,
-            (i + _sqliteChunkSize > termsList.length) ? termsList.length : i + _sqliteChunkSize,
+            (i + _sqliteChunkSize > termsList.length)
+                ? termsList.length
+                : i + _sqliteChunkSize,
           );
           final placeholders = List.filled(chunk.length, '?').join(',');
           final rows = db.select(
@@ -302,32 +334,7 @@ class SqliteStorage implements StorageAdapter {
       }
 
       // 5. Update doc_frequency for all affected term_ids and prune zero-df terms
-      if (affectedTermIds.isNotEmpty) {
-        final updateFreqStmt = db.prepare('''
-          UPDATE terms SET doc_frequency = (
-            SELECT COUNT(DISTINCT doc_id) FROM postings WHERE postings.term_id = terms.term_id
-          ) WHERE term_id = ?;
-        ''');
-        for (final termId in affectedTermIds) {
-          updateFreqStmt.execute([termId]);
-        }
-        updateFreqStmt.close();
-
-        final affectedList = affectedTermIds.toList();
-        for (int i = 0; i < affectedList.length; i += _sqliteChunkSize) {
-          final chunk = affectedList.sublist(
-            i,
-            (i + _sqliteChunkSize > affectedList.length)
-                ? affectedList.length
-                : i + _sqliteChunkSize,
-          );
-          final placeholders = List.filled(chunk.length, '?').join(',');
-          db.execute(
-            'DELETE FROM terms WHERE term_id IN ($placeholders) AND doc_frequency <= 0;',
-            chunk,
-          );
-        }
-      }
+      _pruneZeroDfTermsSync(affectedTermIds);
 
       // 6. Insert facets
       if (facets.isNotEmpty) {
@@ -351,65 +358,92 @@ class SqliteStorage implements StorageAdapter {
     }
   }
 
+  void _pruneZeroDfTermsSync(Set<int> affectedTermIds) {
+    if (affectedTermIds.isEmpty) return;
+
+    final updateFreqStmt = db.prepare('''
+      UPDATE terms SET doc_frequency = (
+        SELECT COUNT(DISTINCT doc_id) FROM postings WHERE postings.term_id = terms.term_id
+      ) WHERE term_id = ?;
+    ''');
+    for (final termId in affectedTermIds) {
+      updateFreqStmt.execute([termId]);
+    }
+    updateFreqStmt.close();
+
+    final affectedList = affectedTermIds.toList();
+    for (int i = 0; i < affectedList.length; i += _sqliteChunkSize) {
+      final chunk = affectedList.sublist(
+        i,
+        (i + _sqliteChunkSize > affectedList.length)
+            ? affectedList.length
+            : i + _sqliteChunkSize,
+      );
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      db.execute(
+        'DELETE FROM terms WHERE term_id IN ($placeholders) AND doc_frequency <= 0;',
+        chunk,
+      );
+    }
+  }
+
   @override
-  Future<void> deleteDocument(String docId) async {
+  Future<void> deleteDocument(String docId) => deleteDocuments([docId]);
+
+  @override
+  Future<void> deleteDocuments(List<String> docIds) async {
+    if (docIds.isEmpty) return;
+    final uniqueIds = docIds.toSet().toList();
+
     db.execute('BEGIN IMMEDIATE TRANSACTION;');
     try {
-      final oldDocs = db.select(
-        'SELECT field_lengths_json FROM documents WHERE doc_id = ?;',
-        [docId],
-      );
-      if (oldDocs.isEmpty) {
-        db.execute('COMMIT;');
-        return;
-      }
-
-      int totalDocs = _readTotalDocsSync() - 1;
+      int totalDocs = _readTotalDocsSync();
       final fieldTotals = _readFieldTotalsSync();
-      final oldLengths = jsonDecode(oldDocs.first['field_lengths_json'] as String) as Map<String, dynamic>;
-      for (final entry in oldLengths.entries) {
-        final next = (fieldTotals[entry.key] ?? 0) - (entry.value as int);
-        if (next <= 0) {
-          fieldTotals.remove(entry.key);
-        } else {
-          fieldTotals[entry.key] = next;
+      final affectedTermIds = <int>{};
+
+      for (int i = 0; i < uniqueIds.length; i += _sqliteChunkSize) {
+        final chunk = uniqueIds.sublist(
+          i,
+          (i + _sqliteChunkSize > uniqueIds.length)
+              ? uniqueIds.length
+              : i + _sqliteChunkSize,
+        );
+        final placeholders = List.filled(chunk.length, '?').join(',');
+
+        final oldDocs = db.select(
+          'SELECT field_lengths_json FROM documents WHERE doc_id IN ($placeholders);',
+          chunk,
+        );
+        for (final row in oldDocs) {
+          totalDocs--;
+          final oldLengths =
+              jsonDecode(row['field_lengths_json'] as String)
+                  as Map<String, dynamic>;
+          for (final entry in oldLengths.entries) {
+            final next = (fieldTotals[entry.key] ?? 0) - (entry.value as int);
+            if (next <= 0) {
+              fieldTotals.remove(entry.key);
+            } else {
+              fieldTotals[entry.key] = next;
+            }
+          }
         }
+
+        final oldTermRows = db.select(
+          'SELECT DISTINCT term_id FROM postings WHERE doc_id IN ($placeholders);',
+          chunk,
+        );
+        for (final row in oldTermRows) {
+          affectedTermIds.add(row['term_id'] as int);
+        }
+
+        db.execute(
+          'DELETE FROM documents WHERE doc_id IN ($placeholders);',
+          chunk,
+        );
       }
 
-      final oldTermRows = db.select(
-        'SELECT DISTINCT term_id FROM postings WHERE doc_id = ?;',
-        [docId],
-      );
-      final affectedTermIds = oldTermRows.map((r) => r['term_id'] as int).toList();
-
-      db.execute('DELETE FROM documents WHERE doc_id = ?;', [docId]);
-
-      if (affectedTermIds.isNotEmpty) {
-        final updateFreqStmt = db.prepare('''
-          UPDATE terms SET doc_frequency = (
-            SELECT COUNT(DISTINCT doc_id) FROM postings WHERE postings.term_id = terms.term_id
-          ) WHERE term_id = ?;
-        ''');
-        for (final termId in affectedTermIds) {
-          updateFreqStmt.execute([termId]);
-        }
-        updateFreqStmt.close();
-
-        for (int i = 0; i < affectedTermIds.length; i += _sqliteChunkSize) {
-          final chunk = affectedTermIds.sublist(
-            i,
-            (i + _sqliteChunkSize > affectedTermIds.length)
-                ? affectedTermIds.length
-                : i + _sqliteChunkSize,
-          );
-          final placeholders = List.filled(chunk.length, '?').join(',');
-          db.execute(
-            'DELETE FROM terms WHERE term_id IN ($placeholders) AND doc_frequency <= 0;',
-            chunk,
-          );
-        }
-      }
-
+      _pruneZeroDfTermsSync(affectedTermIds);
       _writeTotalsSync(totalDocs < 0 ? 0 : totalDocs, fieldTotals);
       db.execute('COMMIT;');
     } catch (e) {
@@ -419,16 +453,49 @@ class SqliteStorage implements StorageAdapter {
   }
 
   @override
+  Future<Map<String, String>> getDocumentHashes(List<String> docIds) async {
+    if (docIds.isEmpty) return const {};
+    final uniqueIds = docIds.toSet().toList();
+    final hashes = <String, String>{};
+    for (int i = 0; i < uniqueIds.length; i += _sqliteChunkSize) {
+      final chunk = uniqueIds.sublist(
+        i,
+        (i + _sqliteChunkSize > uniqueIds.length)
+            ? uniqueIds.length
+            : i + _sqliteChunkSize,
+      );
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final rows = db.select(
+        'SELECT doc_id, content_hash FROM documents WHERE doc_id IN ($placeholders) AND content_hash IS NOT NULL;',
+        chunk,
+      );
+      for (final row in rows) {
+        final hash = row['content_hash'] as String?;
+        if (hash != null) {
+          hashes[row['doc_id'] as String] = hash;
+        }
+      }
+    }
+    return hashes;
+  }
+
+  @override
   Future<DocumentRecord?> getDocument(String docId) async {
-    final rows = db.select('SELECT * FROM documents WHERE doc_id = ?;', [docId]);
+    final rows = db.select('SELECT * FROM documents WHERE doc_id = ?;', [
+      docId,
+    ]);
     if (rows.isEmpty) return null;
     final row = rows.first;
     return DocumentRecord(
       docId: row['doc_id'] as String,
       payloadJson: row['payload_json'] as String,
-      structuredData: jsonDecode(row['structured_json'] as String) as Map<String, dynamic>,
-      fieldLengths: (jsonDecode(row['field_lengths_json'] as String) as Map<String, dynamic>)
-          .map((k, v) => MapEntry(k, v as int)),
+      structuredData:
+          jsonDecode(row['structured_json'] as String) as Map<String, dynamic>,
+      fieldLengths:
+          (jsonDecode(row['field_lengths_json'] as String)
+                  as Map<String, dynamic>)
+              .map((k, v) => MapEntry(k, v as int)),
+      contentHash: row['content_hash'] as String?,
     );
   }
 
@@ -439,31 +506,47 @@ class SqliteStorage implements StorageAdapter {
     for (int i = 0; i < docIds.length; i += _sqliteChunkSize) {
       final chunk = docIds.sublist(
         i,
-        (i + _sqliteChunkSize > docIds.length) ? docIds.length : i + _sqliteChunkSize,
+        (i + _sqliteChunkSize > docIds.length)
+            ? docIds.length
+            : i + _sqliteChunkSize,
       );
       final placeholders = List.filled(chunk.length, '?').join(',');
-      final rows = db.select('SELECT * FROM documents WHERE doc_id IN ($placeholders);', chunk);
+      final rows = db.select(
+        'SELECT * FROM documents WHERE doc_id IN ($placeholders);',
+        chunk,
+      );
       for (final row in rows) {
-        results.add(DocumentRecord(
-          docId: row['doc_id'] as String,
-          payloadJson: row['payload_json'] as String,
-          structuredData: jsonDecode(row['structured_json'] as String) as Map<String, dynamic>,
-          fieldLengths: (jsonDecode(row['field_lengths_json'] as String) as Map<String, dynamic>)
-              .map((k, v) => MapEntry(k, v as int)),
-        ));
+        results.add(
+          DocumentRecord(
+            docId: row['doc_id'] as String,
+            payloadJson: row['payload_json'] as String,
+            structuredData:
+                jsonDecode(row['structured_json'] as String)
+                    as Map<String, dynamic>,
+            fieldLengths:
+                (jsonDecode(row['field_lengths_json'] as String)
+                        as Map<String, dynamic>)
+                    .map((k, v) => MapEntry(k, v as int)),
+            contentHash: row['content_hash'] as String?,
+          ),
+        );
       }
     }
     return results;
   }
 
   @override
-  Future<Map<String, Map<String, int>>> getDocumentFieldLengths(List<String> docIds) async {
+  Future<Map<String, Map<String, int>>> getDocumentFieldLengths(
+    List<String> docIds,
+  ) async {
     if (docIds.isEmpty) return const {};
     final result = <String, Map<String, int>>{};
     for (int i = 0; i < docIds.length; i += _sqliteChunkSize) {
       final chunk = docIds.sublist(
         i,
-        (i + _sqliteChunkSize > docIds.length) ? docIds.length : i + _sqliteChunkSize,
+        (i + _sqliteChunkSize > docIds.length)
+            ? docIds.length
+            : i + _sqliteChunkSize,
       );
       final placeholders = List.filled(chunk.length, '?').join(',');
       final rows = db.select(
@@ -471,14 +554,21 @@ class SqliteStorage implements StorageAdapter {
         chunk,
       );
       for (final row in rows) {
-        final decoded = jsonDecode(row['field_lengths_json'] as String) as Map<String, dynamic>;
-        result[row['doc_id'] as String] = decoded.map((k, v) => MapEntry(k, v as int));
+        final decoded =
+            jsonDecode(row['field_lengths_json'] as String)
+                as Map<String, dynamic>;
+        result[row['doc_id'] as String] = decoded.map(
+          (k, v) => MapEntry(k, v as int),
+        );
       }
     }
     return result;
   }
 
-  List<PostingRecord> _mapPostingRows(ResultSet rows, {bool includePositions = true}) {
+  List<PostingRecord> _mapPostingRows(
+    ResultSet rows, {
+    bool includePositions = true,
+  }) {
     return rows.map((row) {
       final positions = includePositions
           ? PostingRecord.unpackPositions(row['positions_blob'] as Uint8List)
@@ -499,12 +589,15 @@ class SqliteStorage implements StorageAdapter {
     bool includePositions = true,
   }) async {
     final posSelect = includePositions ? ', p.positions_blob' : '';
-    final rows = db.select('''
+    final rows = db.select(
+      '''
       SELECT t.term, p.doc_id, p.field, p.term_frequency$posSelect
       FROM postings p
       JOIN terms t ON p.term_id = t.term_id
       WHERE t.term = ?;
-    ''', [term]);
+    ''',
+      [term],
+    );
     return _mapPostingRows(rows, includePositions: includePositions);
   }
 
@@ -519,7 +612,9 @@ class SqliteStorage implements StorageAdapter {
     for (int i = 0; i < terms.length; i += _sqliteChunkSize) {
       final chunk = terms.sublist(
         i,
-        (i + _sqliteChunkSize > terms.length) ? terms.length : i + _sqliteChunkSize,
+        (i + _sqliteChunkSize > terms.length)
+            ? terms.length
+            : i + _sqliteChunkSize,
       );
       final placeholders = List.filled(chunk.length, '?').join(',');
       final rows = db.select('''
@@ -543,21 +638,28 @@ class SqliteStorage implements StorageAdapter {
     final lastUnit = prefix.codeUnitAt(prefix.length - 1);
     if (lastUnit < 0xFFFF) {
       // B-tree range scan using idx_terms_term
-      final upperBound = '${prefix.substring(0, prefix.length - 1)}${String.fromCharCode(lastUnit + 1)}';
-      final rows = db.select('''
+      final upperBound =
+          '${prefix.substring(0, prefix.length - 1)}${String.fromCharCode(lastUnit + 1)}';
+      final rows = db.select(
+        '''
         SELECT t.term, p.doc_id, p.field, p.term_frequency$posSelect
         FROM postings p
         JOIN terms t ON p.term_id = t.term_id
         WHERE t.term >= ? AND t.term < ?;
-      ''', [prefix, upperBound]);
+      ''',
+        [prefix, upperBound],
+      );
       return _mapPostingRows(rows, includePositions: includePositions);
     }
-    final rows = db.select('''
+    final rows = db.select(
+      '''
       SELECT t.term, p.doc_id, p.field, p.term_frequency$posSelect
       FROM postings p
       JOIN terms t ON p.term_id = t.term_id
       WHERE t.term LIKE ?;
-    ''', ['$prefix%']);
+    ''',
+      ['$prefix%'],
+    );
     return _mapPostingRows(rows, includePositions: includePositions);
   }
 
@@ -568,12 +670,15 @@ class SqliteStorage implements StorageAdapter {
     bool includePositions = true,
   }) async {
     final posSelect = includePositions ? ', p.positions_blob' : '';
-    final rows = db.select('''
+    final rows = db.select(
+      '''
       SELECT t.term, p.doc_id, p.field, p.term_frequency$posSelect
       FROM postings p
       JOIN terms t ON p.term_id = t.term_id
       WHERE t.term_length BETWEEN ? AND ?;
-    ''', [minLength, maxLength]);
+    ''',
+      [minLength, maxLength],
+    );
     return _mapPostingRows(rows, includePositions: includePositions);
   }
 
@@ -584,7 +689,9 @@ class SqliteStorage implements StorageAdapter {
     for (int i = 0; i < terms.length; i += _sqliteChunkSize) {
       final chunk = terms.sublist(
         i,
-        (i + _sqliteChunkSize > terms.length) ? terms.length : i + _sqliteChunkSize,
+        (i + _sqliteChunkSize > terms.length)
+            ? terms.length
+            : i + _sqliteChunkSize,
       );
       final placeholders = List.filled(chunk.length, '?').join(',');
       final rows = db.select('''
@@ -636,27 +743,39 @@ class SqliteStorage implements StorageAdapter {
             );
             params.addAll([path, path, val.toDouble()]);
           } else {
-            whereClauses.add('LOWER(CAST(json_extract(structured_json, ?) AS TEXT)) = LOWER(?)');
+            whereClauses.add(
+              'LOWER(CAST(json_extract(structured_json, ?) AS TEXT)) = LOWER(?)',
+            );
             params.addAll([path, val.toString()]);
           }
         case FilterOperator.inList:
-          final values = (filter.value is Iterable) ? (filter.value as Iterable).toList() : const [];
+          final values = (filter.value is Iterable)
+              ? (filter.value as Iterable).toList()
+              : const [];
           if (values.isEmpty) return const <String>{};
           final placeholders = List.filled(values.length, 'LOWER(?)').join(',');
-          whereClauses.add('LOWER(CAST(json_extract(structured_json, ?) AS TEXT)) IN ($placeholders)');
+          whereClauses.add(
+            'LOWER(CAST(json_extract(structured_json, ?) AS TEXT)) IN ($placeholders)',
+          );
           params.add(path);
           for (final v in values) {
             params.add(v.toString());
           }
         case FilterOperator.range:
-          whereClauses.add("json_type(structured_json, ?) IN ('integer', 'real')");
+          whereClauses.add(
+            "json_type(structured_json, ?) IN ('integer', 'real')",
+          );
           params.add(path);
           if (filter.min != null) {
-            whereClauses.add('CAST(json_extract(structured_json, ?) AS REAL) >= ?');
+            whereClauses.add(
+              'CAST(json_extract(structured_json, ?) AS REAL) >= ?',
+            );
             params.addAll([path, filter.min!.toDouble()]);
           }
           if (filter.max != null) {
-            whereClauses.add('CAST(json_extract(structured_json, ?) AS REAL) <= ?');
+            whereClauses.add(
+              'CAST(json_extract(structured_json, ?) AS REAL) <= ?',
+            );
             params.addAll([path, filter.max!.toDouble()]);
           }
         case FilterOperator.gt:
@@ -687,7 +806,8 @@ class SqliteStorage implements StorageAdapter {
       }
     }
 
-    final sql = 'SELECT doc_id FROM documents WHERE ${whereClauses.join(' AND ')};';
+    final sql =
+        'SELECT doc_id FROM documents WHERE ${whereClauses.join(' AND ')};';
     final rows = db.select(sql, params);
     return rows.map((r) => r['doc_id'] as String).toSet();
   }
@@ -724,11 +844,16 @@ class SqliteStorage implements StorageAdapter {
 
     // Chunk docIdFilter safely to stay under SQLITE_MAX_VARIABLE_NUMBER
     final docList = docIdFilter.toList();
-    final maxDocsPerChunk = (_sqliteChunkSize - facetFields.length).clamp(50, _sqliteChunkSize);
+    final maxDocsPerChunk = (_sqliteChunkSize - facetFields.length).clamp(
+      50,
+      _sqliteChunkSize,
+    );
     for (int i = 0; i < docList.length; i += maxDocsPerChunk) {
       final chunk = docList.sublist(
         i,
-        (i + maxDocsPerChunk > docList.length) ? docList.length : i + maxDocsPerChunk,
+        (i + maxDocsPerChunk > docList.length)
+            ? docList.length
+            : i + maxDocsPerChunk,
       );
       final docPlaceholders = List.filled(chunk.length, '?').join(',');
       final params = <dynamic>[...facetFields, ...chunk];

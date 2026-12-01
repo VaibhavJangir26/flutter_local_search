@@ -174,7 +174,7 @@ print(res.items); // ['flutter']
 
 ---
 
-## 12 Core Capabilities of flutter_local_search
+## 13 Core Capabilities of flutter_local_search
 
 ### 1. Field-Weighted BM25F Relevance Ranking
 Boost high-signal fields (`SearchField.text(p.name, weight: 3.0)`) above body/description fields (`weight: 1.0`). Field weights and length normalization statistics are persisted across app restarts.
@@ -227,18 +227,23 @@ final res = await search.search('pro', facets: ['brand', 'inStock']);
 print(res.facetCounts['brand']); // {'Apple': 12, 'Samsung': 4}
 ```
 
-### 7. Word-Boundary Snippet Highlighting
-Wraps matched tokens in `<mark>` (or custom `highlightPreTag` / `highlightPostTag`) while strictly respecting word boundaries:
+### 7. Word-Boundary Snippet Highlighting & Contextual Excerpts
+Wraps matched tokens in `<mark>` (or custom `highlightPreTag` / `highlightPostTag`), returns structured `HighlightMatch(term, start, end)` character offsets for Flutter `RichText`/`TextSpan`, and supports plain contextual excerpts (`snippets: true`) for long documents:
 
 ```dart
 final res = await search.search(
   'titanium',
   options: const SearchOptions(
     highlight: true,
+    snippets: true,
+    maxSnippetLength: 100,
     highlightPreTag: '<mark>',
     highlightPostTag: '</mark>',
   ),
 );
+
+print(res.highlights); // Map<docId, Map<field, List<String>>>
+final spans = res.hits.first.highlightPositions['description'];
 ```
 
 ### 8. Boolean Query Parser & Fluent AST DSL
@@ -262,16 +267,48 @@ With `useIsolate: true` (default for disk-backed SQLite), indexing and searching
 ### 10. Persistent SQLite WAL & Fast Cold Reopen
 Runs SQLite in **Write-Ahead Logging (WAL)** mode and persists corpus metadata/lengths so reopening an indexed database on cold launch is near-instant.
 
-### 11. Incremental Upsert, Remove & Clear
-Update individual records without reindexing the entire dataset:
+### 11. Bulk, Incremental, Hash-Skip & Resumable Imports
+Chunk large datasets, stream batches, skip unchanged documents via content hashing, resume interrupted imports with `importId`, and delete multiple IDs atomically:
 
 ```dart
+// Chunked bulk import with resumable checkpoint
+await search.index.addDocuments(
+  largeDataset,
+  batchSize: 1000,
+  importId: 'catalog_sync_v1',
+);
+
+// Incremental update (skips unchanged documents automatically)
+final report = await search.index.updateDocuments(updatedItems);
+print('Updated: ${report.indexedCount}, Skipped: ${report.skippedCount}');
+
+// Single or bulk delete & clear
 await search.upsert(updatedProduct);
-await search.remove('product_123');
-await search.clear();
+await search.index.deleteDocumentsByIds(['product_123', 'product_456']);
+await search.index.clearIndex();
 ```
 
-### 12. Built-In Reactive & Empty-State Flutter Widgets
+### 12. Cooperative Search Cancellation & Cursor Pagination
+Cancel outdated keystroke searches in-flight on the background `IsolateWorker`, and paginate large or changing result sets cleanly with `cursor` / `nextCursor`:
+
+```dart
+final token = SearchCancellationToken();
+
+final page1 = await search.search(
+  'flutter',
+  options: const SearchOptions(limit: 20),
+  cancellationToken: token,
+);
+
+if (page1.hasMore) {
+  final page2 = await search.search(
+    'flutter',
+    options: SearchOptions(limit: 20, cursor: page1.nextCursor),
+  );
+}
+```
+
+### 13. Built-In Reactive & Empty-State Flutter Widgets
 Handles loading states, empty searches, and filter resets out of the box—or check `response.isEmpty` / `response.isNotEmpty` in your own UI:
 
 ```dart

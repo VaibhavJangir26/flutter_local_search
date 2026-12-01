@@ -16,6 +16,7 @@ export 'src/index/highlighter.dart';
 export 'src/index/inverted_index.dart';
 export 'src/index/phrase_matcher.dart';
 export 'src/index/prefix_matcher.dart';
+export 'src/models/search_cancellation.dart';
 export 'src/models/search_field.dart';
 export 'src/models/search_filter.dart';
 export 'src/models/search_options.dart';
