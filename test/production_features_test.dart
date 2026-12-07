@@ -525,4 +525,195 @@ void main() {
       },
     );
   });
+
+  group('Two-Step Fuzzy Optimization & Edge Cases', () {
+    test(
+      'scans candidate terms without loading unrelated length-window postings and guards maxEditDistance <= 0',
+      () async {
+        final spy = _SpyFuzzyStorage(MemoryStorage());
+        final search = FlutterLocalSearch.fromJsonList(
+          indexName: 'two_step_fuzzy',
+          storage: spy,
+          useIsolate: false,
+        );
+        await search.initialize();
+
+        await search.indexAll([
+          {'id': '1', 'title': 'Apple Watch Series'},
+          {'id': '2', 'title': 'Music Player Audio'},
+          {'id': '3', 'title': 'Light Desk Lamp'},
+          {'id': '4', 'title': 'iPhone 15 Pro'},
+          {'id': '5', 'title': 'iPhon Case'},
+        ]);
+
+        spy.resetCounts();
+
+        // Multi-term typo + prefix: 'iphons' is edit distance 1 from both 'iphone' and 'iphon'
+        final res = await search.search(
+          'iphons',
+          options: const SearchOptions(
+            fuzzy: true,
+            prefix: true,
+            maxEditDistance: 1,
+          ),
+        );
+
+        expect(res.totalHits, 2);
+        // Must NEVER call legacy full-join length-window posting scan
+        expect(spy.lengthWindowPostingsCalls, 0);
+        // Must scan lightweight terms list once and fetch postings only for matched terms
+        expect(spy.lengthWindowTermsCalls, 1);
+        expect(
+          spy.fetchedTermsBatches.expand((b) => b),
+          isNot(anyElement(isIn(['apple', 'music', 'light', 'watch']))),
+        );
+
+        // maxEditDistance: 0 safely degrades to exact-only without errors
+        final exactOnly = await search.search(
+          'iphons',
+          options: const SearchOptions(fuzzy: true, maxEditDistance: 0),
+        );
+        expect(exactOnly.totalHits, 0);
+
+        await search.close();
+      },
+    );
+  });
+}
+
+class _SpyFuzzyStorage implements StorageAdapter {
+  final StorageAdapter _inner;
+  int lengthWindowPostingsCalls = 0;
+  int lengthWindowTermsCalls = 0;
+  final List<List<String>> fetchedTermsBatches = [];
+
+  _SpyFuzzyStorage(this._inner);
+
+  void resetCounts() {
+    lengthWindowPostingsCalls = 0;
+    lengthWindowTermsCalls = 0;
+    fetchedTermsBatches.clear();
+  }
+
+  @override
+  Future<void> open() => _inner.open();
+
+  @override
+  Future<void> close() => _inner.close();
+
+  @override
+  Future<void> clear() => _inner.clear();
+
+  @override
+  Future<void> saveMetadata(String key, String value) =>
+      _inner.saveMetadata(key, value);
+
+  @override
+  Future<void> deleteMetadata(String key) => _inner.deleteMetadata(key);
+
+  @override
+  Future<String?> getMetadata(String key) => _inner.getMetadata(key);
+
+  @override
+  Future<void> saveBatch({
+    required List<DocumentRecord> documents,
+    required List<PostingRecord> postings,
+    required List<FacetRecord> facets,
+  }) => _inner.saveBatch(
+    documents: documents,
+    postings: postings,
+    facets: facets,
+  );
+
+  @override
+  Future<void> deleteDocument(String docId) => _inner.deleteDocument(docId);
+
+  @override
+  Future<void> deleteDocuments(List<String> docIds) =>
+      _inner.deleteDocuments(docIds);
+
+  @override
+  Future<Map<String, String>> getDocumentHashes(List<String> docIds) =>
+      _inner.getDocumentHashes(docIds);
+
+  @override
+  Future<DocumentRecord?> getDocument(String docId) =>
+      _inner.getDocument(docId);
+
+  @override
+  Future<List<DocumentRecord>> getDocuments(List<String> docIds) =>
+      _inner.getDocuments(docIds);
+
+  @override
+  Future<Map<String, Map<String, int>>> getDocumentFieldLengths(
+    List<String> docIds,
+  ) => _inner.getDocumentFieldLengths(docIds);
+
+  @override
+  Future<List<PostingRecord>> getPostingsForTerm(
+    String term, {
+    bool includePositions = true,
+  }) => _inner.getPostingsForTerm(term, includePositions: includePositions);
+
+  @override
+  Future<List<PostingRecord>> getPostingsForTerms(
+    List<String> terms, {
+    bool includePositions = true,
+  }) {
+    fetchedTermsBatches.add(List<String>.from(terms));
+    return _inner.getPostingsForTerms(
+      terms,
+      includePositions: includePositions,
+    );
+  }
+
+  @override
+  Future<List<PostingRecord>> getPostingsForPrefix(
+    String prefix, {
+    bool includePositions = true,
+  }) => _inner.getPostingsForPrefix(prefix, includePositions: includePositions);
+
+  @override
+  Future<List<PostingRecord>> getPostingsForLengthWindow(
+    int minLength,
+    int maxLength, {
+    bool includePositions = true,
+  }) {
+    lengthWindowPostingsCalls++;
+    return _inner.getPostingsForLengthWindow(
+      minLength,
+      maxLength,
+      includePositions: includePositions,
+    );
+  }
+
+  @override
+  Future<List<String>> getTermsInLengthWindow(int minLength, int maxLength) {
+    lengthWindowTermsCalls++;
+    return _inner.getTermsInLengthWindow(minLength, maxLength);
+  }
+
+  @override
+  Future<Map<String, int>> getDocFrequencies(List<String> terms) =>
+      _inner.getDocFrequencies(terms);
+
+  @override
+  Future<int> getDocumentCount() => _inner.getDocumentCount();
+
+  @override
+  Future<Map<String, int>> getFieldTotalLengths() =>
+      _inner.getFieldTotalLengths();
+
+  @override
+  Future<Set<String>> filterDocIds(List<SearchFilter> filters) =>
+      _inner.filterDocIds(filters);
+
+  @override
+  Future<Map<String, Map<String, int>>> aggregateFacets({
+    required List<String> facetFields,
+    Set<String>? docIdFilter,
+  }) => _inner.aggregateFacets(
+    facetFields: facetFields,
+    docIdFilter: docIdFilter,
+  );
 }

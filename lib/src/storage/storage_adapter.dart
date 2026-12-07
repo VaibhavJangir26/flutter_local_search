@@ -73,6 +73,11 @@ abstract class StorageAdapter {
     bool includePositions = true,
   });
 
+  /// Retrieves only indexed term strings whose length falls within [[minLength], [maxLength]].
+  ///
+  /// Used for two-step fuzzy search so non-matching postings are never loaded.
+  Future<List<String>> getTermsInLengthWindow(int minLength, int maxLength);
+
   /// Retrieves document frequency (number of unique documents containing term) for given terms.
   Future<Map<String, int>> getDocFrequencies(List<String> terms);
 

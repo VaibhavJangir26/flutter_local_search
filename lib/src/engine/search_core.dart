@@ -548,6 +548,7 @@ class SearchCoreExecutor {
 
     final matchedPostings = <PostingRecord>[];
     final termMultipliers = <String, double>{};
+    final alreadyFetchedTerms = <String>{};
 
     void recordMultiplier(String term, double multiplier) {
       final existing = termMultipliers[term];
@@ -565,6 +566,7 @@ class SearchCoreExecutor {
     for (final p in exactPostings) {
       matchedPostings.add(p);
       recordMultiplier(p.term, 1.0);
+      alreadyFetchedTerms.add(p.term);
     }
 
     // 2. Prefix matches (weight = 0.85)
@@ -580,34 +582,52 @@ class SearchCoreExecutor {
           if (p.term == qTerm) continue;
           matchedPostings.add(p);
           recordMultiplier(p.term, PrefixMatcher.defaultPrefixWeight);
+          alreadyFetchedTerms.add(p.term);
         }
       }
     }
 
-    // 3. Fuzzy matches (Damerau-Levenshtein with length window pruning)
-    if (options.fuzzy) {
+    // 3. Two-step fuzzy matches: evaluate edit distance over lightweight term
+    // strings first, then fetch postings only for terms that actually match.
+    if (options.fuzzy && options.maxEditDistance > 0) {
+      final fuzzyTermsToFetch = <String>{};
+      final windowTermsCache = <String, List<String>>{};
+
       for (final qTerm in queryTerms) {
         _checkCancelled(isCancelled);
-        final minLen = (qTerm.length - options.maxEditDistance).clamp(1, 256);
+        final rawMin = qTerm.length - options.maxEditDistance;
+        final minLen = rawMin < 1 ? 1 : rawMin;
         final maxLen = qTerm.length + options.maxEditDistance;
-        final windowPostings = await storage.getPostingsForLengthWindow(
-          minLen,
-          maxLen,
-          includePositions: false,
-        );
+        final cacheKey = '$minLen:$maxLen';
+        final candidateTerms = windowTermsCache[cacheKey] ??= await storage
+            .getTermsInLengthWindow(minLen, maxLen);
 
-        for (final p in windowPostings) {
-          if (p.term == qTerm) continue;
+        for (final candidateTerm in candidateTerms) {
+          if (candidateTerm == qTerm) continue;
           final dist = FuzzyMatcher.matchDistance(
             qTerm,
-            p.term,
+            candidateTerm,
             maxDistance: options.maxEditDistance,
           );
           if (dist != null) {
-            matchedPostings.add(p);
-            recordMultiplier(p.term, FuzzyMatcher.weightForDistance(dist));
+            recordMultiplier(
+              candidateTerm,
+              FuzzyMatcher.weightForDistance(dist),
+            );
+            if (!alreadyFetchedTerms.contains(candidateTerm)) {
+              fuzzyTermsToFetch.add(candidateTerm);
+            }
           }
         }
+      }
+
+      if (fuzzyTermsToFetch.isNotEmpty) {
+        _checkCancelled(isCancelled);
+        final fuzzyPostings = await storage.getPostingsForTerms(
+          fuzzyTermsToFetch.toList(),
+          includePositions: false,
+        );
+        matchedPostings.addAll(fuzzyPostings);
       }
     }
 

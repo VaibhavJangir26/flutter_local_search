@@ -66,6 +66,7 @@ class SqliteStorage implements StorageAdapter {
 
       CREATE INDEX IF NOT EXISTS idx_terms_term ON terms(term);
       CREATE INDEX IF NOT EXISTS idx_terms_len ON terms(term_length);
+      CREATE INDEX IF NOT EXISTS idx_terms_len_term ON terms(term_length, term);
 
       CREATE TABLE IF NOT EXISTS postings (
         term_id INTEGER NOT NULL,
@@ -680,6 +681,19 @@ class SqliteStorage implements StorageAdapter {
       [minLength, maxLength],
     );
     return _mapPostingRows(rows, includePositions: includePositions);
+  }
+
+  @override
+  Future<List<String>> getTermsInLengthWindow(
+    int minLength,
+    int maxLength,
+  ) async {
+    if (maxLength < minLength) return const [];
+    final rows = db.select(
+      'SELECT term FROM terms WHERE term_length BETWEEN ? AND ?;',
+      [minLength, maxLength],
+    );
+    return [for (final row in rows) row['term'] as String];
   }
 
   @override

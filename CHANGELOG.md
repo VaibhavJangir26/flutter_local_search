@@ -1,3 +1,9 @@
+## 1.2.1
+
+* **Two-Step Fuzzy Search Optimization**:
+  * Added `getTermsInLengthWindow(minLength, maxLength)` on `StorageAdapter`, `SqliteStorage`, and `MemoryStorage` with a covering `idx_terms_len_term` SQLite index.
+  * Fuzzy matching now scans lightweight candidate term strings first and fetches postings only for matched terms, cutting fuzzy disk I/O and memory allocations.
+
 ## 0.2.0
 
 * **Bulk & Streaming Indexing (`search.index.*`)**:

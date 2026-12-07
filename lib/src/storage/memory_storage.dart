@@ -221,6 +221,22 @@ class MemoryStorage implements StorageAdapter {
   }
 
   @override
+  Future<List<String>> getTermsInLengthWindow(
+    int minLength,
+    int maxLength,
+  ) async {
+    if (maxLength < minLength) return const [];
+    final results = <String>[];
+    for (final term in _termPostings.keys) {
+      final len = term.length;
+      if (len >= minLength && len <= maxLength) {
+        results.add(term);
+      }
+    }
+    return results;
+  }
+
+  @override
   Future<Map<String, int>> getDocFrequencies(List<String> terms) async {
     final map = <String, int>{};
     for (final t in terms) {
