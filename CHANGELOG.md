@@ -1,4 +1,4 @@
-## 1.2.1
+## 1.0.0
 
 * **Two-Step Fuzzy Search Optimization**:
   * Added `getTermsInLengthWindow(minLength, maxLength)` on `StorageAdapter`, `SqliteStorage`, and `MemoryStorage` with a covering `idx_terms_len_term` SQLite index.
