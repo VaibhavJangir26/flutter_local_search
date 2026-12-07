@@ -1,4 +1,5 @@
 import 'dart:convert';
+
 import '../analyzer/text_analyzer.dart';
 import '../filter/facet_engine.dart';
 import '../index/bm25f_scorer.dart';
@@ -6,7 +7,9 @@ import '../index/fuzzy_matcher.dart';
 import '../index/inverted_index.dart';
 import '../index/phrase_matcher.dart';
 import '../index/prefix_matcher.dart';
+import '../models/search_cancellation.dart';
 import '../models/search_options.dart';
+import '../models/search_response.dart';
 import '../query/search_query.dart';
 import '../storage/storage_adapter.dart';
 import '../storage/storage_records.dart';
@@ -47,6 +50,7 @@ class RawSearchResult {
   final Map<String, Map<String, int>> facetCounts;
   final Set<String> matchedTerms;
   final int queryTimeMs;
+  final String? nextCursor;
 
   const RawSearchResult({
     required this.queryText,
@@ -55,6 +59,7 @@ class RawSearchResult {
     required this.facetCounts,
     required this.matchedTerms,
     required this.queryTimeMs,
+    this.nextCursor,
   });
 }
 
@@ -63,6 +68,34 @@ class _NodeEvaluation {
   final Set<String> matchedTerms;
 
   const _NodeEvaluation(this.scores, this.matchedTerms);
+}
+
+class _SearchCursor {
+  final double score;
+  final String docId;
+
+  const _SearchCursor(this.score, this.docId);
+
+  static String encode(double score, String docId) {
+    final payload = jsonEncode({'s': score, 'id': docId});
+    return base64Url.encode(utf8.encode(payload));
+  }
+
+  static _SearchCursor? decode(String? cursor) {
+    if (cursor == null || cursor.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(utf8.decode(base64Url.decode(cursor)));
+      if (decoded is! Map<String, dynamic>) return null;
+      final score = decoded['s'];
+      final docId = decoded['id'];
+      if (score is num && docId is String) {
+        return _SearchCursor(score.toDouble(), docId);
+      }
+      return null;
+    } catch (_) {
+      throw FormatException('Invalid search pagination cursor: "$cursor"');
+    }
+  }
 }
 
 /// Shared, storage-agnostic indexing and query execution engine.
@@ -89,12 +122,56 @@ class SearchCoreExecutor {
     this.facetEngine = const FacetEngine(),
   });
 
-  /// Indexes a batch of [RawDocumentInput]s atomically and persists field weights.
-  Future<void> indexBatch(List<RawDocumentInput> inputs) async {
-    if (inputs.isEmpty) return;
+  /// Indexes a batch of [RawDocumentInput]s atomically, collapsing duplicate
+  /// IDs within the batch and optionally skipping unchanged documents.
+  Future<BatchIndexReport> indexBatch(
+    List<RawDocumentInput> inputs, {
+    bool skipUnchanged = false,
+  }) async {
+    if (inputs.isEmpty) {
+      return const BatchIndexReport(indexedCount: 0);
+    }
+
+    // Deduplicate incoming IDs, keeping the latest occurrence while preserving final order.
+    final dedupMap = <String, RawDocumentInput>{};
+    for (final input in inputs) {
+      dedupMap.remove(input.docId);
+      dedupMap[input.docId] = input;
+    }
+    final deduped = dedupMap.values.toList();
+    final deduplicatedCount = inputs.length - deduped.length;
+
+    List<RawDocumentInput> toIndex = deduped;
+    int skippedCount = 0;
+
+    if (skipUnchanged) {
+      final existingHashes = await storage.getDocumentHashes(
+        deduped.map((e) => e.docId).toList(),
+      );
+      if (existingHashes.isNotEmpty) {
+        toIndex = <RawDocumentInput>[];
+        for (final input in deduped) {
+          final existingHash = existingHashes[input.docId];
+          if (existingHash != null &&
+              existingHash == input.computeContentHash()) {
+            skippedCount++;
+          } else {
+            toIndex.add(input);
+          }
+        }
+      }
+    }
+
+    if (toIndex.isEmpty) {
+      return BatchIndexReport(
+        indexedCount: 0,
+        skippedCount: skippedCount,
+        deduplicatedCount: deduplicatedCount,
+      );
+    }
 
     final builder = InvertedIndexBuilder(analyzer);
-    final built = builder.buildBatch(inputs);
+    final built = builder.buildBatch(toIndex);
 
     await storage.saveBatch(
       documents: built.documents,
@@ -104,14 +181,35 @@ class SearchCoreExecutor {
 
     if (built.fieldWeights.isNotEmpty) {
       final existing = await _loadFieldWeights();
-      final merged = Map<String, double>.from(existing)..addAll(built.fieldWeights);
+      final merged = Map<String, double>.from(existing)
+        ..addAll(built.fieldWeights);
       _cachedFieldWeights = merged;
       await storage.saveMetadata(_metaFieldWeightsKey, jsonEncode(merged));
     }
+
+    return BatchIndexReport(
+      indexedCount: toIndex.length,
+      skippedCount: skippedCount,
+      deduplicatedCount: deduplicatedCount,
+    );
   }
 
   /// Removes a single document by ID.
   Future<void> remove(String docId) => storage.deleteDocument(docId);
+
+  /// Removes multiple documents by ID in one atomic transaction.
+  Future<void> removeBatch(List<String> docIds) =>
+      storage.deleteDocuments(docIds);
+
+  /// Saves a metadata entry.
+  Future<void> saveMetadata(String key, String value) =>
+      storage.saveMetadata(key, value);
+
+  /// Retrieves a metadata entry.
+  Future<String?> getMetadata(String key) => storage.getMetadata(key);
+
+  /// Deletes a metadata entry.
+  Future<void> deleteMetadata(String key) => storage.deleteMetadata(key);
 
   /// Clears all documents, index terms, postings, and cached field weights.
   Future<void> clear() async {
@@ -127,17 +225,35 @@ class SearchCoreExecutor {
       return _cachedFieldWeights!;
     }
     final decoded = jsonDecode(raw) as Map<String, dynamic>;
-    _cachedFieldWeights = decoded.map((k, v) => MapEntry(k, (v as num).toDouble()));
+    _cachedFieldWeights = decoded.map(
+      (k, v) => MapEntry(k, (v as num).toDouble()),
+    );
     return _cachedFieldWeights!;
   }
 
+  void _checkCancelled(bool Function()? isCancelled) {
+    if (isCancelled != null && isCancelled()) {
+      throw const SearchCancelledException();
+    }
+  }
+
   /// Executes a structured [RawSearchRequest] and returns ranked raw hits + facets.
-  Future<RawSearchResult> executeSearch(RawSearchRequest request) async {
+  Future<RawSearchResult> executeSearch(
+    RawSearchRequest request, {
+    bool Function()? isCancelled,
+  }) async {
+    _checkCancelled(isCancelled);
     final stopwatch = Stopwatch()..start();
 
     final filters = request.query.filters;
-    final matchingFilterIds = await facetEngine.evaluateFilters(storage, filters);
+    final matchingFilterIds = await facetEngine.evaluateFilters(
+      storage,
+      filters,
+    );
+    _checkCancelled(isCancelled);
+
     final totalDocs = await storage.getDocumentCount();
+    _checkCancelled(isCancelled);
 
     if (totalDocs == 0 || (filters.isNotEmpty && matchingFilterIds.isEmpty)) {
       stopwatch.stop();
@@ -153,6 +269,8 @@ class SearchCoreExecutor {
 
     final fieldWeights = await _loadFieldWeights();
     final totalFieldLengths = await storage.getFieldTotalLengths();
+    _checkCancelled(isCancelled);
+
     final avgFieldLengths = <String, double>{
       for (final entry in totalFieldLengths.entries)
         entry.key: totalDocs > 0 ? entry.value / totalDocs : 1.0,
@@ -174,41 +292,76 @@ class SearchCoreExecutor {
         totalDocs: totalDocs,
         avgFieldLengths: avgFieldLengths,
         fieldWeights: fieldWeights,
+        isCancelled: isCancelled,
       );
       docScores = evaluation.scores;
       matchedTerms.addAll(evaluation.matchedTerms);
     }
+
+    _checkCancelled(isCancelled);
 
     // Apply structured filter boundary
     if (filters.isNotEmpty) {
       docScores.removeWhere((docId, _) => !matchingFilterIds.contains(docId));
     }
 
-    // Sort descending by BM25F score
+    // Strict deterministic total ordering: (score DESC, docId ASC) for reliable cursors
     final sortedEntries = docScores.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
+      ..sort((a, b) {
+        final scoreCmp = b.value.compareTo(a.value);
+        return scoreCmp != 0 ? scoreCmp : a.key.compareTo(b.key);
+      });
 
     final totalHits = sortedEntries.length;
+    final limit = request.options.limit < 0 ? 0 : request.options.limit;
+    final offset = request.options.offset < 0 ? 0 : request.options.offset;
+    final parsedCursor = _SearchCursor.decode(request.options.cursor);
 
-    // Paginate
-    final pagedEntries = sortedEntries
-        .skip(request.options.offset)
-        .take(request.options.limit)
-        .toList();
+    final List<MapEntry<String, double>> afterCursor;
+    if (parsedCursor != null) {
+      final anchorIdx = sortedEntries.indexWhere(
+        (e) => e.key == parsedCursor.docId,
+      );
+      if (anchorIdx != -1) {
+        // Prefer exact anchor docId when still present so corpus IDF/avgLen
+        // shifts from concurrent inserts do not invalidate raw score cursors.
+        afterCursor = sortedEntries.sublist(anchorIdx + 1);
+      } else {
+        afterCursor = sortedEntries.where((entry) {
+          if (entry.value < parsedCursor.score) return true;
+          if (entry.value == parsedCursor.score) {
+            return entry.key.compareTo(parsedCursor.docId) > 0;
+          }
+          return false;
+        }).toList();
+      }
+    } else {
+      afterCursor = sortedEntries.skip(offset).toList();
+    }
+
+    final pagedEntries = afterCursor.take(limit).toList();
+    final hasMore = afterCursor.length > pagedEntries.length;
+    final nextCursor = hasMore && pagedEntries.isNotEmpty
+        ? _SearchCursor.encode(pagedEntries.last.value, pagedEntries.last.key)
+        : null;
 
     final pagedIds = pagedEntries.map((e) => e.key).toList();
     final docs = await storage.getDocuments(pagedIds);
+    _checkCancelled(isCancelled);
+
     final docMap = {for (final d in docs) d.docId: d};
 
     final hits = <RawSearchHit>[];
     for (final entry in pagedEntries) {
       final doc = docMap[entry.key];
       if (doc == null) continue;
-      hits.add(RawSearchHit(
-        docId: entry.key,
-        payloadJson: doc.payloadJson,
-        score: entry.value,
-      ));
+      hits.add(
+        RawSearchHit(
+          docId: entry.key,
+          payloadJson: doc.payloadJson,
+          score: entry.value,
+        ),
+      );
     }
 
     // Aggregate facets across matching documents
@@ -219,6 +372,7 @@ class SearchCoreExecutor {
         request.facets,
         matchingDocIds: docScores.keys.toSet(),
       );
+      _checkCancelled(isCancelled);
     }
 
     stopwatch.stop();
@@ -230,6 +384,7 @@ class SearchCoreExecutor {
       facetCounts: facetCounts,
       matchedTerms: matchedTerms,
       queryTimeMs: stopwatch.elapsedMilliseconds,
+      nextCursor: nextCursor,
     );
   }
 
@@ -241,7 +396,9 @@ class SearchCoreExecutor {
     required int totalDocs,
     required Map<String, double> avgFieldLengths,
     required Map<String, double> fieldWeights,
+    bool Function()? isCancelled,
   }) async {
+    _checkCancelled(isCancelled);
     switch (node) {
       case MatchQueryNode(:final text):
         return _evaluateMatch(
@@ -251,6 +408,7 @@ class SearchCoreExecutor {
           totalDocs: totalDocs,
           avgFieldLengths: avgFieldLengths,
           fieldWeights: fieldWeights,
+          isCancelled: isCancelled,
         );
 
       case PhraseQueryNode(:final phrase, :final slop):
@@ -261,6 +419,7 @@ class SearchCoreExecutor {
           totalDocs: totalDocs,
           avgFieldLengths: avgFieldLengths,
           fieldWeights: fieldWeights,
+          isCancelled: isCancelled,
         );
 
       case OrQueryNode(:final children):
@@ -275,16 +434,20 @@ class SearchCoreExecutor {
             totalDocs: totalDocs,
             avgFieldLengths: avgFieldLengths,
             fieldWeights: fieldWeights,
+            isCancelled: isCancelled,
           );
           combinedTerms.addAll(res.matchedTerms);
           for (final entry in res.scores.entries) {
-            combinedScores[entry.key] = (combinedScores[entry.key] ?? 0.0) + entry.value;
+            combinedScores[entry.key] =
+                (combinedScores[entry.key] ?? 0.0) + entry.value;
           }
         }
         return _NodeEvaluation(combinedScores, combinedTerms);
 
       case AndQueryNode(:final children):
-        final positiveNodes = children.where((c) => c is! NotQueryNode).toList();
+        final positiveNodes = children
+            .where((c) => c is! NotQueryNode)
+            .toList();
         final notNodes = children.whereType<NotQueryNode>().toList();
 
         Map<String, double>? currentScores;
@@ -304,16 +467,19 @@ class SearchCoreExecutor {
               totalDocs: totalDocs,
               avgFieldLengths: avgFieldLengths,
               fieldWeights: fieldWeights,
+              isCancelled: isCancelled,
             );
             combinedTerms.addAll(res.matchedTerms);
 
             if (currentScores == null) {
               currentScores = Map<String, double>.from(res.scores);
             } else {
-              // Intersect and sum scores
-              currentScores.removeWhere((docId, _) => !res.scores.containsKey(docId));
+              currentScores.removeWhere(
+                (docId, _) => !res.scores.containsKey(docId),
+              );
               for (final docId in currentScores.keys.toList()) {
-                currentScores[docId] = currentScores[docId]! + res.scores[docId]!;
+                currentScores[docId] =
+                    currentScores[docId]! + res.scores[docId]!;
               }
             }
 
@@ -325,7 +491,6 @@ class SearchCoreExecutor {
 
         final resolvedScores = currentScores ?? <String, double>{};
 
-        // Apply NOT exclusions
         for (final notNode in notNodes) {
           final excludedRes = await _evaluateNode(
             node: notNode.child,
@@ -335,6 +500,7 @@ class SearchCoreExecutor {
             totalDocs: totalDocs,
             avgFieldLengths: avgFieldLengths,
             fieldWeights: fieldWeights,
+            isCancelled: isCancelled,
           );
           for (final excludedId in excludedRes.scores.keys) {
             resolvedScores.remove(excludedId);
@@ -352,6 +518,7 @@ class SearchCoreExecutor {
           totalDocs: totalDocs,
           avgFieldLengths: avgFieldLengths,
           fieldWeights: fieldWeights,
+          isCancelled: isCancelled,
         );
         final surviving = <String, double>{};
         for (final id in allFilterMatchedIds) {
@@ -370,7 +537,9 @@ class SearchCoreExecutor {
     required int totalDocs,
     required Map<String, double> avgFieldLengths,
     required Map<String, double> fieldWeights,
+    bool Function()? isCancelled,
   }) async {
+    _checkCancelled(isCancelled);
     final tokens = analyzer.analyze(text);
     final queryTerms = tokens.map((t) => t.term).toSet().toList();
     if (queryTerms.isEmpty) {
@@ -379,6 +548,7 @@ class SearchCoreExecutor {
 
     final matchedPostings = <PostingRecord>[];
     final termMultipliers = <String, double>{};
+    final alreadyFetchedTerms = <String>{};
 
     void recordMultiplier(String term, double multiplier) {
       final existing = termMultipliers[term];
@@ -392,50 +562,72 @@ class SearchCoreExecutor {
       queryTerms,
       includePositions: false,
     );
+    _checkCancelled(isCancelled);
     for (final p in exactPostings) {
       matchedPostings.add(p);
       recordMultiplier(p.term, 1.0);
+      alreadyFetchedTerms.add(p.term);
     }
 
     // 2. Prefix matches (weight = 0.85)
     if (options.prefix) {
       for (final qTerm in queryTerms) {
+        _checkCancelled(isCancelled);
         final prefixPostings = await prefixMatcher.matchPrefix(
           storage,
           qTerm,
           includePositions: false,
         );
         for (final p in prefixPostings) {
-          if (p.term == qTerm) continue; // Already scored as exact
+          if (p.term == qTerm) continue;
           matchedPostings.add(p);
           recordMultiplier(p.term, PrefixMatcher.defaultPrefixWeight);
+          alreadyFetchedTerms.add(p.term);
         }
       }
     }
 
-    // 3. Fuzzy matches (Damerau-Levenshtein with length window pruning)
-    if (options.fuzzy) {
-      for (final qTerm in queryTerms) {
-        final minLen = (qTerm.length - options.maxEditDistance).clamp(1, 256);
-        final maxLen = qTerm.length + options.maxEditDistance;
-        final windowPostings = await storage.getPostingsForLengthWindow(
-          minLen,
-          maxLen,
-          includePositions: false,
-        );
+    // 3. Two-step fuzzy matches: evaluate edit distance over lightweight term
+    // strings first, then fetch postings only for terms that actually match.
+    if (options.fuzzy && options.maxEditDistance > 0) {
+      final fuzzyTermsToFetch = <String>{};
+      final windowTermsCache = <String, List<String>>{};
 
-        for (final p in windowPostings) {
-          if (p.term == qTerm) continue;
+      for (final qTerm in queryTerms) {
+        _checkCancelled(isCancelled);
+        final rawMin = qTerm.length - options.maxEditDistance;
+        final minLen = rawMin < 1 ? 1 : rawMin;
+        final maxLen = qTerm.length + options.maxEditDistance;
+        final cacheKey = '$minLen:$maxLen';
+        final candidateTerms = windowTermsCache[cacheKey] ??= await storage
+            .getTermsInLengthWindow(minLen, maxLen);
+
+        for (final candidateTerm in candidateTerms) {
+          if (candidateTerm == qTerm) continue;
           final dist = FuzzyMatcher.matchDistance(
             qTerm,
-            p.term,
+            candidateTerm,
             maxDistance: options.maxEditDistance,
           );
           if (dist != null) {
-            matchedPostings.add(p);
-            recordMultiplier(p.term, FuzzyMatcher.weightForDistance(dist));
+            recordMultiplier(
+              candidateTerm,
+              FuzzyMatcher.weightForDistance(dist),
+            );
+            if (!alreadyFetchedTerms.contains(candidateTerm)) {
+              fuzzyTermsToFetch.add(candidateTerm);
+            }
           }
         }
+      }
+
+      if (fuzzyTermsToFetch.isNotEmpty) {
+        _checkCancelled(isCancelled);
+        final fuzzyPostings = await storage.getPostingsForTerms(
+          fuzzyTermsToFetch.toList(),
+          includePositions: false,
+        );
+        matchedPostings.addAll(fuzzyPostings);
       }
     }
 
@@ -451,7 +643,6 @@ class SearchCoreExecutor {
       return const _NodeEvaluation({}, {});
     }
 
-    // Deduplicate postings per (term, docId, field) in case prefix & fuzzy hit the same term
     final seenPostings = <String>{};
     final dedupedPostings = <PostingRecord>[];
     for (final p in filteredPostings) {
@@ -463,9 +654,11 @@ class SearchCoreExecutor {
 
     final candidateIds = dedupedPostings.map((p) => p.docId).toSet().toList();
     final docLengths = await storage.getDocumentFieldLengths(candidateIds);
+    _checkCancelled(isCancelled);
 
     final matchedTerms = termMultipliers.keys.toList();
     final docFrequencies = await storage.getDocFrequencies(matchedTerms);
+    _checkCancelled(isCancelled);
 
     final scores = scorer.scoreDocuments(
       queryTerms: matchedTerms,
@@ -488,7 +681,9 @@ class SearchCoreExecutor {
     required int totalDocs,
     required Map<String, double> avgFieldLengths,
     required Map<String, double> fieldWeights,
+    bool Function()? isCancelled,
   }) async {
+    _checkCancelled(isCancelled);
     final tokens = analyzer.analyze(phrase);
     final orderedTerms = tokens.map((t) => t.term).toList();
     if (orderedTerms.isEmpty) {
@@ -497,6 +692,7 @@ class SearchCoreExecutor {
 
     final uniqueTerms = orderedTerms.toSet().toList();
     final postings = await storage.getPostingsForTerms(uniqueTerms);
+    _checkCancelled(isCancelled);
 
     final filteredPostings = allowedDocIds != null
         ? postings.where((p) => allowedDocIds.contains(p.docId)).toList()
@@ -516,9 +712,11 @@ class SearchCoreExecutor {
         .where((p) => matchedDocIds.contains(p.docId))
         .toList();
 
-    final docLengths = await storage.getDocumentFieldLengths(matchedDocIds.toList());
-
+    final docLengths = await storage.getDocumentFieldLengths(
+      matchedDocIds.toList(),
+    );
     final docFrequencies = await storage.getDocFrequencies(uniqueTerms);
+    _checkCancelled(isCancelled);
 
     final scores = scorer.scoreDocuments(
       queryTerms: uniqueTerms,

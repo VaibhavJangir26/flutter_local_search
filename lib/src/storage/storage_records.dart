@@ -6,12 +6,14 @@ class DocumentRecord {
   final String payloadJson;
   final Map<String, dynamic> structuredData;
   final Map<String, int> fieldLengths;
+  final String? contentHash;
 
   const DocumentRecord({
     required this.docId,
     required this.payloadJson,
     required this.structuredData,
     required this.fieldLengths,
+    this.contentHash,
   });
 }
 

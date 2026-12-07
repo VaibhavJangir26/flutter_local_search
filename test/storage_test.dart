@@ -49,7 +49,11 @@ void main() {
             positions: [1],
           );
 
-          final facet = FacetRecord(field: 'brand', value: 'Apple', docId: 'doc_1');
+          final facet = FacetRecord(
+            field: 'brand',
+            value: 'Apple',
+            docId: 'doc_1',
+          );
 
           await storage.saveBatch(
             documents: [doc],
@@ -74,78 +78,210 @@ void main() {
           expect(prefixPostings.length, 1);
           expect(prefixPostings.first.term, 'macbook');
 
-          final facetCounts = await storage.aggregateFacets(facetFields: ['brand']);
+          final facetCounts = await storage.aggregateFacets(
+            facetFields: ['brand'],
+          );
           expect(facetCounts['brand']?['Apple'], 1);
         });
 
-        test('filterDocIds evaluates ranges, equals, and boolean filters', () async {
-          final docs = [
-            DocumentRecord(
-              docId: 'd1',
+        test(
+          'filterDocIds evaluates ranges, equals, and boolean filters',
+          () async {
+            final docs = [
+              DocumentRecord(
+                docId: 'd1',
+                payloadJson: '{}',
+                structuredData: {
+                  'price': 100,
+                  'brand': 'Apple',
+                  'inStock': true,
+                },
+                fieldLengths: {},
+              ),
+              DocumentRecord(
+                docId: 'd2',
+                payloadJson: '{}',
+                structuredData: {
+                  'price': 250,
+                  'brand': 'Samsung',
+                  'inStock': false,
+                },
+                fieldLengths: {},
+              ),
+              DocumentRecord(
+                docId: 'd3',
+                payloadJson: '{}',
+                structuredData: {
+                  'price': 500,
+                  'brand': 'Apple',
+                  'inStock': false,
+                },
+                fieldLengths: {},
+              ),
+            ];
+
+            await storage.saveBatch(documents: docs, postings: [], facets: []);
+
+            // Filter by brand == 'Apple'
+            final appleDocs = await storage.filterDocIds([
+              SearchFilter.equals('brand', 'Apple'),
+            ]);
+            expect(appleDocs, containsAll(['d1', 'd3']));
+            expect(appleDocs.contains('d2'), isFalse);
+
+            // Filter by range price <= 300 AND inStock == true
+            final inStockBudget = await storage.filterDocIds([
+              SearchFilter.range('price', max: 300),
+              SearchFilter.boolean('inStock', true),
+            ]);
+            expect(inStockBudget, {'d1'});
+          },
+        );
+
+        test(
+          'deleteDocument cleans up documents, postings, and facets',
+          () async {
+            final doc = DocumentRecord(
+              docId: 'doc_del',
               payloadJson: '{}',
-              structuredData: {'price': 100, 'brand': 'Apple', 'inStock': true},
+              structuredData: {'brand': 'Sony'},
               fieldLengths: {},
-            ),
-            DocumentRecord(
-              docId: 'd2',
+            );
+            final posting = PostingRecord(
+              term: 'sony',
+              docId: 'doc_del',
+              field: 'name',
+              termFrequency: 1,
+              positions: [0],
+            );
+            final facet = FacetRecord(
+              field: 'brand',
+              value: 'Sony',
+              docId: 'doc_del',
+            );
+
+            await storage.saveBatch(
+              documents: [doc],
+              postings: [posting],
+              facets: [facet],
+            );
+
+            expect(await storage.getDocumentCount(), 1);
+            expect(await storage.getPostingsForTerm('sony'), isNotEmpty);
+
+            await storage.deleteDocument('doc_del');
+
+            expect(await storage.getDocumentCount(), 0);
+            expect(await storage.getPostingsForTerm('sony'), isEmpty);
+            final facetCounts = await storage.aggregateFacets(
+              facetFields: ['brand'],
+            );
+            expect(facetCounts['brand']?['Sony'], isNull);
+          },
+        );
+
+        test(
+          'getTermsInLengthWindow returns distinct matching terms within bounds',
+          () async {
+            const doc = DocumentRecord(
+              docId: 'd_len',
               payloadJson: '{}',
-              structuredData: {'price': 250, 'brand': 'Samsung', 'inStock': false},
-              fieldLengths: {},
-            ),
-            DocumentRecord(
-              docId: 'd3',
-              payloadJson: '{}',
-              structuredData: {'price': 500, 'brand': 'Apple', 'inStock': false},
-              fieldLengths: {},
-            ),
-          ];
+              structuredData: {},
+              fieldLengths: {'name': 4},
+            );
+            await storage.saveBatch(
+              documents: [doc],
+              postings: const [
+                PostingRecord(
+                  term: 'go',
+                  docId: 'd_len',
+                  field: 'name',
+                  termFrequency: 1,
+                  positions: [0],
+                ),
+                PostingRecord(
+                  term: 'dart',
+                  docId: 'd_len',
+                  field: 'name',
+                  termFrequency: 1,
+                  positions: [1],
+                ),
+                PostingRecord(
+                  term: 'flutter',
+                  docId: 'd_len',
+                  field: 'name',
+                  termFrequency: 1,
+                  positions: [2],
+                ),
+                PostingRecord(
+                  term: 'sqlite3',
+                  docId: 'd_len',
+                  field: 'name',
+                  termFrequency: 1,
+                  positions: [3],
+                ),
+              ],
+              facets: const [],
+            );
 
-          await storage.saveBatch(documents: docs, postings: [], facets: []);
+            final terms = await storage.getTermsInLengthWindow(4, 7);
+            expect(terms, unorderedEquals(['dart', 'flutter', 'sqlite3']));
+            expect(terms.contains('go'), isFalse);
 
-          // Filter by brand == 'Apple'
-          final appleDocs = await storage.filterDocIds([SearchFilter.equals('brand', 'Apple')]);
-          expect(appleDocs, containsAll(['d1', 'd3']));
-          expect(appleDocs.contains('d2'), isFalse);
+            // Invalid range guards cleanly
+            expect(await storage.getTermsInLengthWindow(7, 4), isEmpty);
+          },
+        );
 
-          // Filter by range price <= 300 AND inStock == true
-          final inStockBudget = await storage.filterDocIds([
-            SearchFilter.range('price', max: 300),
-            SearchFilter.boolean('inStock', true),
-          ]);
-          expect(inStockBudget, {'d1'});
-        });
-
-        test('deleteDocument cleans up documents, postings, and facets', () async {
-          final doc = DocumentRecord(
-            docId: 'doc_del',
+        test('getTermsInLengthWindow returns distinct matching terms within bounds',
+            () async {
+          const doc = DocumentRecord(
+            docId: 'd_len',
             payloadJson: '{}',
-            structuredData: {'brand': 'Sony'},
-            fieldLengths: {},
+            structuredData: {},
+            fieldLengths: {'name': 4},
           );
-          final posting = PostingRecord(
-            term: 'sony',
-            docId: 'doc_del',
-            field: 'name',
-            termFrequency: 1,
-            positions: [0],
-          );
-          final facet = FacetRecord(field: 'brand', value: 'Sony', docId: 'doc_del');
-
           await storage.saveBatch(
             documents: [doc],
-            postings: [posting],
-            facets: [facet],
+            postings: const [
+              PostingRecord(
+                term: 'go',
+                docId: 'd_len',
+                field: 'name',
+                termFrequency: 1,
+                positions: [0],
+              ),
+              PostingRecord(
+                term: 'dart',
+                docId: 'd_len',
+                field: 'name',
+                termFrequency: 1,
+                positions: [1],
+              ),
+              PostingRecord(
+                term: 'flutter',
+                docId: 'd_len',
+                field: 'name',
+                termFrequency: 1,
+                positions: [2],
+              ),
+              PostingRecord(
+                term: 'sqlite3',
+                docId: 'd_len',
+                field: 'name',
+                termFrequency: 1,
+                positions: [3],
+              ),
+            ],
+            facets: const [],
           );
 
-          expect(await storage.getDocumentCount(), 1);
-          expect(await storage.getPostingsForTerm('sony'), isNotEmpty);
+          final terms = await storage.getTermsInLengthWindow(4, 7);
+          expect(terms, unorderedEquals(['dart', 'flutter', 'sqlite3']));
+          expect(terms.contains('go'), isFalse);
 
-          await storage.deleteDocument('doc_del');
-
-          expect(await storage.getDocumentCount(), 0);
-          expect(await storage.getPostingsForTerm('sony'), isEmpty);
-          final facetCounts = await storage.aggregateFacets(facetFields: ['brand']);
-          expect(facetCounts['brand']?['Sony'], isNull);
+          // Invalid range guards cleanly
+          expect(await storage.getTermsInLengthWindow(7, 4), isEmpty);
         });
       });
     }

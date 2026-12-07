@@ -1,3 +1,25 @@
+## 1.2.1
+
+* **Two-Step Fuzzy Search Optimization**:
+  * Added `getTermsInLengthWindow(minLength, maxLength)` on `StorageAdapter`, `SqliteStorage`, and `MemoryStorage` with a covering `idx_terms_len_term` SQLite index.
+  * Fuzzy matching now scans lightweight candidate term strings first and fetches postings only for matched terms, cutting fuzzy disk I/O and memory allocations.
+
+## 0.2.0
+
+* **Bulk & Streaming Indexing (`search.index.*`)**:
+  * Added `addDocuments(Iterable<T>, {batchSize = 1000, importId})`, `addDocumentsInBatches(Stream<List<T>>)`, `updateDocuments(...)`, `deleteDocumentsByIds(List<String>)`, and `clearIndex()`.
+  * Automatic duplicate `docId` collapse within batches so dirty feeds never trigger SQLite `PRIMARY KEY` conflicts.
+* **True Incremental Updates & Resumable Imports**:
+  * Added deterministic `content_hash` storage (with non-destructive `ALTER TABLE` migration for older SQLite databases) so `updateDocuments` skips unchanged items.
+  * Added `importId` checkpoint persistence (`getImportCheckpoint` / `clearImportCheckpoint`) to resume interrupted imports cleanly across app restarts.
+* **Structured Highlight Positions & Configurable Snippets**:
+  * Added `HighlightMatch(term, start, end)` spans in `hit.highlightPositions` for native Flutter `RichText` / `TextSpan` styling, plus `response.highlights` and `response.snippets`.
+  * Added `snippets`, `maxSnippetLength`, and `maxSnippetsPerField` on `SearchOptions`.
+* **Cooperative Search Cancellation**:
+  * Added `SearchCancellationToken` and `SearchCancelledException` with immediate out-of-band `IsolateWorker` cancellation for rapid search-as-you-type UIs.
+* **Cursor-Based Pagination**:
+  * Added deterministic `(score DESC, docId ASC)` tie-breaking and hybrid `cursor` / `nextCursor` / `hasMore` pagination resilient to live dataset mutations.
+
 ## 0.1.1
 
 * **Full pub.dev Scoring & Static Analysis Compliance**:

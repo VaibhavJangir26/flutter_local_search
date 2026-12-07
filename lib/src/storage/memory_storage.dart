@@ -42,6 +42,11 @@ class MemoryStorage implements StorageAdapter {
   }
 
   @override
+  Future<void> deleteMetadata(String key) async {
+    _meta.remove(key);
+  }
+
+  @override
   Future<String?> getMetadata(String key) async {
     return _meta[key];
   }
@@ -61,7 +66,8 @@ class MemoryStorage implements StorageAdapter {
     for (final doc in documents) {
       _documents[doc.docId] = doc;
       for (final entry in doc.fieldLengths.entries) {
-        _fieldTotalLengths[entry.key] = (_fieldTotalLengths[entry.key] ?? 0) + entry.value;
+        _fieldTotalLengths[entry.key] =
+            (_fieldTotalLengths[entry.key] ?? 0) + entry.value;
       }
     }
 
@@ -111,6 +117,25 @@ class MemoryStorage implements StorageAdapter {
   }
 
   @override
+  Future<void> deleteDocuments(List<String> docIds) async {
+    for (final docId in docIds) {
+      await deleteDocument(docId);
+    }
+  }
+
+  @override
+  Future<Map<String, String>> getDocumentHashes(List<String> docIds) async {
+    final hashes = <String, String>{};
+    for (final docId in docIds) {
+      final hash = _documents[docId]?.contentHash;
+      if (hash != null) {
+        hashes[docId] = hash;
+      }
+    }
+    return hashes;
+  }
+
+  @override
   Future<DocumentRecord?> getDocument(String docId) async {
     return _documents[docId];
   }
@@ -128,7 +153,9 @@ class MemoryStorage implements StorageAdapter {
   }
 
   @override
-  Future<Map<String, Map<String, int>>> getDocumentFieldLengths(List<String> docIds) async {
+  Future<Map<String, Map<String, int>>> getDocumentFieldLengths(
+    List<String> docIds,
+  ) async {
     final result = <String, Map<String, int>>{};
     for (final id in docIds) {
       final doc = _documents[id];
@@ -188,6 +215,22 @@ class MemoryStorage implements StorageAdapter {
       final len = entry.key.length;
       if (len >= minLength && len <= maxLength) {
         results.addAll(entry.value.values);
+      }
+    }
+    return results;
+  }
+
+  @override
+  Future<List<String>> getTermsInLengthWindow(
+    int minLength,
+    int maxLength,
+  ) async {
+    if (maxLength < minLength) return const [];
+    final results = <String>[];
+    for (final term in _termPostings.keys) {
+      final len = term.length;
+      if (len >= minLength && len <= maxLength) {
+        results.add(term);
       }
     }
     return results;
