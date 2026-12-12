@@ -52,18 +52,21 @@ abstract class StorageAdapter {
   Future<List<PostingRecord>> getPostingsForTerm(
     String term, {
     bool includePositions = true,
+    Set<String>? allowedDocIds,
   });
 
   /// Retrieves postings for multiple normalized terms.
   Future<List<PostingRecord>> getPostingsForTerms(
     List<String> terms, {
     bool includePositions = true,
+    Set<String>? allowedDocIds,
   });
 
   /// Retrieves postings for terms matching a prefix.
   Future<List<PostingRecord>> getPostingsForPrefix(
     String prefix, {
     bool includePositions = true,
+    Set<String>? allowedDocIds,
   });
 
   /// Retrieves postings for terms within a length window (for fuzzy search optimization).

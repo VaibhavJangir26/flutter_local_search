@@ -103,6 +103,7 @@ class _SearchCursor {
 /// the background [IsolateWorker] (for persistent SQLite WAL files).
 class SearchCoreExecutor {
   static const String _metaFieldWeightsKey = '_internal_field_weights';
+  static const int defaultDocLengthCacheCapacity = 16384;
 
   final StorageAdapter storage;
   final TextAnalyzer analyzer;
@@ -110,8 +111,10 @@ class SearchCoreExecutor {
   final PrefixMatcher prefixMatcher;
   final PhraseMatcher phraseMatcher;
   final FacetEngine facetEngine;
+  final int docLengthCacheCapacity;
 
   Map<String, double>? _cachedFieldWeights;
+  final Map<String, Map<String, int>> _docLengthsLru = {};
 
   SearchCoreExecutor({
     required this.storage,
@@ -120,7 +123,52 @@ class SearchCoreExecutor {
     this.prefixMatcher = const PrefixMatcher(),
     this.phraseMatcher = const PhraseMatcher(),
     this.facetEngine = const FacetEngine(),
+    this.docLengthCacheCapacity = defaultDocLengthCacheCapacity,
   });
+
+  /// Number of document field-length entries currently cached in memory.
+  int get docLengthCacheSize => _docLengthsLru.length;
+
+  void _putDocLengthInCache(String docId, Map<String, int> lengths) {
+    if (docLengthCacheCapacity <= 0) return;
+    _docLengthsLru.remove(docId);
+    _docLengthsLru[docId] = lengths;
+    if (_docLengthsLru.length > docLengthCacheCapacity) {
+      _docLengthsLru.remove(_docLengthsLru.keys.first);
+    }
+  }
+
+  Future<Map<String, Map<String, int>>> _getDocLengths(
+    List<String> docIds,
+  ) async {
+    if (docIds.isEmpty) return const {};
+    if (docLengthCacheCapacity <= 0) {
+      return storage.getDocumentFieldLengths(docIds);
+    }
+
+    final result = <String, Map<String, int>>{};
+    final missingIds = <String>[];
+
+    for (final docId in docIds) {
+      final cached = _docLengthsLru.remove(docId);
+      if (cached != null) {
+        _docLengthsLru[docId] = cached;
+        result[docId] = cached;
+      } else {
+        missingIds.add(docId);
+      }
+    }
+
+    if (missingIds.isNotEmpty) {
+      final fetched = await storage.getDocumentFieldLengths(missingIds);
+      for (final entry in fetched.entries) {
+        _putDocLengthInCache(entry.key, entry.value);
+        result[entry.key] = _docLengthsLru[entry.key] ?? entry.value;
+      }
+    }
+
+    return result;
+  }
 
   /// Indexes a batch of [RawDocumentInput]s atomically, collapsing duplicate
   /// IDs within the batch and optionally skipping unchanged documents.
@@ -179,6 +227,10 @@ class SearchCoreExecutor {
       facets: built.facets,
     );
 
+    for (final doc in built.documents) {
+      _putDocLengthInCache(doc.docId, doc.fieldLengths);
+    }
+
     if (built.fieldWeights.isNotEmpty) {
       final existing = await _loadFieldWeights();
       final merged = Map<String, double>.from(existing)
@@ -195,11 +247,18 @@ class SearchCoreExecutor {
   }
 
   /// Removes a single document by ID.
-  Future<void> remove(String docId) => storage.deleteDocument(docId);
+  Future<void> remove(String docId) async {
+    await storage.deleteDocument(docId);
+    _docLengthsLru.remove(docId);
+  }
 
   /// Removes multiple documents by ID in one atomic transaction.
-  Future<void> removeBatch(List<String> docIds) =>
-      storage.deleteDocuments(docIds);
+  Future<void> removeBatch(List<String> docIds) async {
+    await storage.deleteDocuments(docIds);
+    for (final docId in docIds) {
+      _docLengthsLru.remove(docId);
+    }
+  }
 
   /// Saves a metadata entry.
   Future<void> saveMetadata(String key, String value) =>
@@ -214,6 +273,7 @@ class SearchCoreExecutor {
   /// Clears all documents, index terms, postings, and cached field weights.
   Future<void> clear() async {
     _cachedFieldWeights = null;
+    _docLengthsLru.clear();
     await storage.clear();
   }
 
@@ -561,6 +621,7 @@ class SearchCoreExecutor {
     final exactPostings = await storage.getPostingsForTerms(
       queryTerms,
       includePositions: false,
+      allowedDocIds: allowedDocIds,
     );
     _checkCancelled(isCancelled);
     for (final p in exactPostings) {
@@ -577,6 +638,7 @@ class SearchCoreExecutor {
           storage,
           qTerm,
           includePositions: false,
+          allowedDocIds: allowedDocIds,
         );
         for (final p in prefixPostings) {
           if (p.term == qTerm) continue;
@@ -626,6 +688,7 @@ class SearchCoreExecutor {
         final fuzzyPostings = await storage.getPostingsForTerms(
           fuzzyTermsToFetch.toList(),
           includePositions: false,
+          allowedDocIds: allowedDocIds,
         );
         matchedPostings.addAll(fuzzyPostings);
       }
@@ -653,7 +716,7 @@ class SearchCoreExecutor {
     }
 
     final candidateIds = dedupedPostings.map((p) => p.docId).toSet().toList();
-    final docLengths = await storage.getDocumentFieldLengths(candidateIds);
+    final docLengths = await _getDocLengths(candidateIds);
     _checkCancelled(isCancelled);
 
     final matchedTerms = termMultipliers.keys.toList();
@@ -691,7 +754,10 @@ class SearchCoreExecutor {
     }
 
     final uniqueTerms = orderedTerms.toSet().toList();
-    final postings = await storage.getPostingsForTerms(uniqueTerms);
+    final postings = await storage.getPostingsForTerms(
+      uniqueTerms,
+      allowedDocIds: allowedDocIds,
+    );
     _checkCancelled(isCancelled);
 
     final filteredPostings = allowedDocIds != null
@@ -712,9 +778,7 @@ class SearchCoreExecutor {
         .where((p) => matchedDocIds.contains(p.docId))
         .toList();
 
-    final docLengths = await storage.getDocumentFieldLengths(
-      matchedDocIds.toList(),
-    );
+    final docLengths = await _getDocLengths(matchedDocIds.toList());
     final docFrequencies = await storage.getDocFrequencies(uniqueTerms);
     _checkCancelled(isCancelled);
 

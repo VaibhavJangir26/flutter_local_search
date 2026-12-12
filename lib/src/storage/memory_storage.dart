@@ -170,20 +170,39 @@ class MemoryStorage implements StorageAdapter {
   Future<List<PostingRecord>> getPostingsForTerm(
     String term, {
     bool includePositions = true,
+    Set<String>? allowedDocIds,
   }) async {
-    return _termPostings[term]?.values.toList() ?? const [];
+    if (allowedDocIds != null && allowedDocIds.isEmpty) return const [];
+    final postings = _termPostings[term];
+    if (postings == null) return const [];
+    if (allowedDocIds == null) return postings.values.toList();
+    return [
+      for (final p in postings.values)
+        if (allowedDocIds.contains(p.docId)) p,
+    ];
   }
 
   @override
   Future<List<PostingRecord>> getPostingsForTerms(
     List<String> terms, {
     bool includePositions = true,
+    Set<String>? allowedDocIds,
   }) async {
+    if (terms.isEmpty) return const [];
+    if (allowedDocIds != null && allowedDocIds.isEmpty) return const [];
     final results = <PostingRecord>[];
     for (final t in terms) {
       final postings = _termPostings[t];
       if (postings != null) {
-        results.addAll(postings.values);
+        if (allowedDocIds == null) {
+          results.addAll(postings.values);
+        } else {
+          for (final p in postings.values) {
+            if (allowedDocIds.contains(p.docId)) {
+              results.add(p);
+            }
+          }
+        }
       }
     }
     return results;
@@ -193,12 +212,22 @@ class MemoryStorage implements StorageAdapter {
   Future<List<PostingRecord>> getPostingsForPrefix(
     String prefix, {
     bool includePositions = true,
+    Set<String>? allowedDocIds,
   }) async {
     if (prefix.isEmpty) return const [];
+    if (allowedDocIds != null && allowedDocIds.isEmpty) return const [];
     final results = <PostingRecord>[];
     for (final entry in _termPostings.entries) {
       if (entry.key.startsWith(prefix)) {
-        results.addAll(entry.value.values);
+        if (allowedDocIds == null) {
+          results.addAll(entry.value.values);
+        } else {
+          for (final p in entry.value.values) {
+            if (allowedDocIds.contains(p.docId)) {
+              results.add(p);
+            }
+          }
+        }
       }
     }
     return results;

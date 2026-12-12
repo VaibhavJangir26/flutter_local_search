@@ -1,3 +1,10 @@
+## 1.0.1
+
+* **Query Performance & Storage Optimizations**:
+  * Added bounded `docLengths` LRU cache (`16,384` entries) in `SearchCoreExecutor` with automatic invalidation on `indexBatch`, `remove`, `removeBatch`, and `clear`.
+  * Tuned `SqliteStorage.open()` with `PRAGMA temp_store = MEMORY;` and `PRAGMA cache_size = -16000;` (16 MB page cache).
+  * Pushed `allowedDocIds` structured filter pushdown directly into `StorageAdapter`, `SqliteStorage` (inline `IN` + indexed RAM `TEMP TABLE` for `> 350` IDs), `MemoryStorage`, and `PrefixMatcher` across exact, prefix, fuzzy, and phrase queries.
+
 ## 1.0.0
 
 * **Two-Step Fuzzy Search Optimization**:
