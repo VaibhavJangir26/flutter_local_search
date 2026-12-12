@@ -233,56 +233,128 @@ void main() {
           },
         );
 
-        test('getTermsInLengthWindow returns distinct matching terms within bounds',
-            () async {
-          const doc = DocumentRecord(
-            docId: 'd_len',
-            payloadJson: '{}',
-            structuredData: {},
-            fieldLengths: {'name': 4},
-          );
-          await storage.saveBatch(
-            documents: [doc],
-            postings: const [
-              PostingRecord(
-                term: 'go',
-                docId: 'd_len',
-                field: 'name',
-                termFrequency: 1,
-                positions: [0],
-              ),
-              PostingRecord(
-                term: 'dart',
-                docId: 'd_len',
-                field: 'name',
-                termFrequency: 1,
-                positions: [1],
-              ),
-              PostingRecord(
-                term: 'flutter',
-                docId: 'd_len',
-                field: 'name',
-                termFrequency: 1,
-                positions: [2],
-              ),
-              PostingRecord(
-                term: 'sqlite3',
-                docId: 'd_len',
-                field: 'name',
-                termFrequency: 1,
-                positions: [3],
-              ),
-            ],
-            facets: const [],
-          );
+        test(
+          'getTermsInLengthWindow returns distinct matching terms within bounds',
+          () async {
+            const doc = DocumentRecord(
+              docId: 'd_len',
+              payloadJson: '{}',
+              structuredData: {},
+              fieldLengths: {'name': 4},
+            );
+            await storage.saveBatch(
+              documents: [doc],
+              postings: const [
+                PostingRecord(
+                  term: 'go',
+                  docId: 'd_len',
+                  field: 'name',
+                  termFrequency: 1,
+                  positions: [0],
+                ),
+                PostingRecord(
+                  term: 'dart',
+                  docId: 'd_len',
+                  field: 'name',
+                  termFrequency: 1,
+                  positions: [1],
+                ),
+                PostingRecord(
+                  term: 'flutter',
+                  docId: 'd_len',
+                  field: 'name',
+                  termFrequency: 1,
+                  positions: [2],
+                ),
+                PostingRecord(
+                  term: 'sqlite3',
+                  docId: 'd_len',
+                  field: 'name',
+                  termFrequency: 1,
+                  positions: [3],
+                ),
+              ],
+              facets: const [],
+            );
 
-          final terms = await storage.getTermsInLengthWindow(4, 7);
-          expect(terms, unorderedEquals(['dart', 'flutter', 'sqlite3']));
-          expect(terms.contains('go'), isFalse);
+            final terms = await storage.getTermsInLengthWindow(4, 7);
+            expect(terms, unorderedEquals(['dart', 'flutter', 'sqlite3']));
+            expect(terms.contains('go'), isFalse);
 
-          // Invalid range guards cleanly
-          expect(await storage.getTermsInLengthWindow(7, 4), isEmpty);
-        });
+            // Invalid range guards cleanly
+            expect(await storage.getTermsInLengthWindow(7, 4), isEmpty);
+          },
+        );
+
+        test(
+          'storage-level allowedDocIds filters postings for small, empty, and >350 doc sets',
+          () async {
+            final docs = <DocumentRecord>[];
+            final postings = <PostingRecord>[];
+            for (int i = 0; i < 420; i++) {
+              final id = 'doc_$i';
+              docs.add(
+                DocumentRecord(
+                  docId: id,
+                  payloadJson: '{}',
+                  structuredData: {},
+                  fieldLengths: {'name': 1},
+                ),
+              );
+              postings.add(
+                PostingRecord(
+                  term: 'flutter',
+                  docId: id,
+                  field: 'name',
+                  termFrequency: 1,
+                  positions: [0],
+                ),
+              );
+            }
+
+            await storage.saveBatch(
+              documents: docs,
+              postings: postings,
+              facets: const [],
+            );
+
+            // Empty allowedDocIds short-circuits to empty
+            expect(
+              await storage.getPostingsForTerm(
+                'flutter',
+                allowedDocIds: const {},
+              ),
+              isEmpty,
+            );
+
+            // Small inline allowedDocIds
+            final smallFiltered = await storage.getPostingsForPrefix(
+              'flu',
+              allowedDocIds: const {'doc_1', 'doc_250'},
+            );
+            expect(
+              smallFiltered.map((p) => p.docId),
+              unorderedEquals(['doc_1', 'doc_250']),
+            );
+
+            // Large (>350) allowedDocIds exercises SQLite TEMP TABLE path
+            final largeAllowed = {for (int i = 0; i < 380; i++) 'doc_$i'};
+            final largeFiltered = await storage.getPostingsForTerms(
+              ['flutter'],
+              includePositions: false,
+              allowedDocIds: largeAllowed,
+            );
+            expect(largeFiltered.length, 380);
+            expect(
+              largeFiltered.every((p) => largeAllowed.contains(p.docId)),
+              isTrue,
+            );
+
+            // Subsequent unfiltered query confirms no temp state leaked
+            final allPostings = await storage.getPostingsForTerm('flutter');
+            expect(allPostings.length, 420);
+          },
+        );
       });
     }
   });

@@ -43,6 +43,8 @@ class SqliteStorage implements StorageAdapter {
     _db!.execute('PRAGMA journal_mode = WAL;');
     _db!.execute('PRAGMA synchronous = NORMAL;');
     _db!.execute('PRAGMA foreign_keys = ON;');
+    _db!.execute('PRAGMA temp_store = MEMORY;');
+    _db!.execute('PRAGMA cache_size = -16000;'); // 16 MB page cache
 
     _initSchema();
   }
@@ -584,84 +586,180 @@ class SqliteStorage implements StorageAdapter {
     }).toList();
   }
 
+  static const int _inlineFilterMaxDocs = 350;
+
+  void _populateAllowedDocsTempTableSync(Set<String> allowedDocIds) {
+    db.execute(
+      'CREATE TEMP TABLE IF NOT EXISTS _fls_allowed_docs (doc_id TEXT PRIMARY KEY);',
+    );
+    db.execute('DELETE FROM temp._fls_allowed_docs;');
+    final ids = allowedDocIds.toList();
+    for (int i = 0; i < ids.length; i += _sqliteChunkSize) {
+      final chunk = ids.sublist(
+        i,
+        (i + _sqliteChunkSize > ids.length) ? ids.length : i + _sqliteChunkSize,
+      );
+      final valueTuples = List.filled(chunk.length, '(?)').join(',');
+      db.execute(
+        'INSERT OR IGNORE INTO temp._fls_allowed_docs(doc_id) VALUES $valueTuples;',
+        chunk,
+      );
+    }
+  }
+
+  List<PostingRecord> _selectPostingsSync({
+    required String whereClause,
+    required List<dynamic> params,
+    required bool includePositions,
+    List<String>? inlineAllowedDocIds,
+    bool joinAllowedDocsTempTable = false,
+  }) {
+    final posSelect = includePositions ? ', p.positions_blob' : '';
+    final tempJoin = joinAllowedDocsTempTable
+        ? 'JOIN temp._fls_allowed_docs a ON p.doc_id = a.doc_id'
+        : '';
+    var resolvedWhere = whereClause;
+    var resolvedParams = params;
+    if (inlineAllowedDocIds != null) {
+      final docPlaceholders = List.filled(
+        inlineAllowedDocIds.length,
+        '?',
+      ).join(',');
+      resolvedWhere = '$whereClause AND p.doc_id IN ($docPlaceholders)';
+      resolvedParams = [...params, ...inlineAllowedDocIds];
+    }
+
+    final rows = db.select('''
+      SELECT t.term, p.doc_id, p.field, p.term_frequency$posSelect
+      FROM postings p
+      JOIN terms t ON p.term_id = t.term_id
+      $tempJoin
+      WHERE $resolvedWhere;
+    ''', resolvedParams);
+    return _mapPostingRows(rows, includePositions: includePositions);
+  }
+
   @override
   Future<List<PostingRecord>> getPostingsForTerm(
     String term, {
     bool includePositions = true,
+    Set<String>? allowedDocIds,
   }) async {
-    final posSelect = includePositions ? ', p.positions_blob' : '';
-    final rows = db.select(
-      '''
-      SELECT t.term, p.doc_id, p.field, p.term_frequency$posSelect
-      FROM postings p
-      JOIN terms t ON p.term_id = t.term_id
-      WHERE t.term = ?;
-    ''',
-      [term],
+    if (allowedDocIds != null && allowedDocIds.isEmpty) return const [];
+    if (allowedDocIds != null && allowedDocIds.length > _inlineFilterMaxDocs) {
+      _populateAllowedDocsTempTableSync(allowedDocIds);
+      try {
+        return _selectPostingsSync(
+          whereClause: 't.term = ?',
+          params: [term],
+          includePositions: includePositions,
+          joinAllowedDocsTempTable: true,
+        );
+      } finally {
+        db.execute('DELETE FROM temp._fls_allowed_docs;');
+      }
+    }
+    return _selectPostingsSync(
+      whereClause: 't.term = ?',
+      params: [term],
+      includePositions: includePositions,
+      inlineAllowedDocIds: allowedDocIds?.toList(),
     );
-    return _mapPostingRows(rows, includePositions: includePositions);
   }
 
   @override
   Future<List<PostingRecord>> getPostingsForTerms(
     List<String> terms, {
     bool includePositions = true,
+    Set<String>? allowedDocIds,
   }) async {
     if (terms.isEmpty) return const [];
-    final posSelect = includePositions ? ', p.positions_blob' : '';
-    final results = <PostingRecord>[];
-    for (int i = 0; i < terms.length; i += _sqliteChunkSize) {
-      final chunk = terms.sublist(
-        i,
-        (i + _sqliteChunkSize > terms.length)
-            ? terms.length
-            : i + _sqliteChunkSize,
-      );
-      final placeholders = List.filled(chunk.length, '?').join(',');
-      final rows = db.select('''
-        SELECT t.term, p.doc_id, p.field, p.term_frequency$posSelect
-        FROM postings p
-        JOIN terms t ON p.term_id = t.term_id
-        WHERE t.term IN ($placeholders);
-      ''', chunk);
-      results.addAll(_mapPostingRows(rows, includePositions: includePositions));
+    if (allowedDocIds != null && allowedDocIds.isEmpty) return const [];
+
+    final useTempTable =
+        allowedDocIds != null && allowedDocIds.length > _inlineFilterMaxDocs;
+    final inlineDocs = (!useTempTable && allowedDocIds != null)
+        ? allowedDocIds.toList()
+        : null;
+    final termChunkLimit = inlineDocs != null
+        ? (_sqliteChunkSize - inlineDocs.length).clamp(50, _sqliteChunkSize)
+        : _sqliteChunkSize;
+
+    if (useTempTable) {
+      _populateAllowedDocsTempTableSync(allowedDocIds);
     }
-    return results;
+
+    try {
+      final results = <PostingRecord>[];
+      for (int i = 0; i < terms.length; i += termChunkLimit) {
+        final chunk = terms.sublist(
+          i,
+          (i + termChunkLimit > terms.length)
+              ? terms.length
+              : i + termChunkLimit,
+        );
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        results.addAll(
+          _selectPostingsSync(
+            whereClause: 't.term IN ($placeholders)',
+            params: chunk,
+            includePositions: includePositions,
+            inlineAllowedDocIds: inlineDocs,
+            joinAllowedDocsTempTable: useTempTable,
+          ),
+        );
+      }
+      return results;
+    } finally {
+      if (useTempTable) {
+        db.execute('DELETE FROM temp._fls_allowed_docs;');
+      }
+    }
   }
 
   @override
   Future<List<PostingRecord>> getPostingsForPrefix(
     String prefix, {
     bool includePositions = true,
+    Set<String>? allowedDocIds,
   }) async {
     if (prefix.isEmpty) return const [];
-    final posSelect = includePositions ? ', p.positions_blob' : '';
+    if (allowedDocIds != null && allowedDocIds.isEmpty) return const [];
+
     final lastUnit = prefix.codeUnitAt(prefix.length - 1);
+    final String whereClause;
+    final List<dynamic> params;
     if (lastUnit < 0xFFFF) {
       // B-tree range scan using idx_terms_term
       final upperBound =
           '${prefix.substring(0, prefix.length - 1)}${String.fromCharCode(lastUnit + 1)}';
-      final rows = db.select(
-        '''
-        SELECT t.term, p.doc_id, p.field, p.term_frequency$posSelect
-        FROM postings p
-        JOIN terms t ON p.term_id = t.term_id
-        WHERE t.term >= ? AND t.term < ?;
-      ''',
-        [prefix, upperBound],
-      );
-      return _mapPostingRows(rows, includePositions: includePositions);
+      whereClause = 't.term >= ? AND t.term < ?';
+      params = [prefix, upperBound];
+    } else {
+      whereClause = 't.term LIKE ?';
+      params = ['$prefix%'];
     }
-    final rows = db.select(
-      '''
-      SELECT t.term, p.doc_id, p.field, p.term_frequency$posSelect
-      FROM postings p
-      JOIN terms t ON p.term_id = t.term_id
-      WHERE t.term LIKE ?;
-    ''',
-      ['$prefix%'],
+
+    if (allowedDocIds != null && allowedDocIds.length > _inlineFilterMaxDocs) {
+      _populateAllowedDocsTempTableSync(allowedDocIds);
+      try {
+        return _selectPostingsSync(
+          whereClause: whereClause,
+          params: params,
+          includePositions: includePositions,
+          joinAllowedDocsTempTable: true,
+        );
+      } finally {
+        db.execute('DELETE FROM temp._fls_allowed_docs;');
+      }
+    }
+
+    return _selectPostingsSync(
+      whereClause: whereClause,
+      params: params,
+      includePositions: includePositions,
+      inlineAllowedDocIds: allowedDocIds?.toList(),
     );
-    return _mapPostingRows(rows, includePositions: includePositions);
   }
 
   @override

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_local_search/flutter_local_search.dart';
+import 'package:flutter_local_search/src/engine/search_core.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart' as sq;
@@ -579,20 +580,164 @@ void main() {
       },
     );
   });
+
+  group('LRU Cache for docLengths & Storage-Level Filter Pushdown', () {
+    test(
+      'LRU cache serves repeated queries with zero storage reads, evicts LRU entries cleanly, and invalidates on update/remove/clear',
+      () async {
+        final spy = _SpyFuzzyStorage(SqliteStorage.inMemory());
+        await spy.open();
+
+        final executor = SearchCoreExecutor(
+          storage: spy,
+          analyzer: const StandardAnalyzer(),
+          scorer: const BM25FScorer(),
+          docLengthCacheCapacity: 3,
+        );
+
+        RawDocumentInput doc(String id, String text) =>
+            RawDocumentInput.fromMap(
+              docId: id,
+              jsonMap: {'id': id, 'title': text},
+              fields: {'title': SearchField.text(text)},
+            );
+
+        await executor.indexBatch([
+          doc('d1', 'alpha flutter'),
+          doc('d2', 'beta flutter'),
+          doc('d3', 'gamma flutter'),
+        ]);
+
+        // indexBatch warmed up the cache (capacity 3)
+        expect(executor.docLengthCacheSize, 3);
+        spy.resetCounts();
+
+        // Repeated query for all 3 cached docs hits 0 SQLite field-length reads
+        final res1 = await executor.executeSearch(
+          RawSearchRequest(
+            rawQueryText: 'flutter',
+            query: SearchQuery.match('flutter'),
+            options: const SearchOptions(),
+            facets: const [],
+          ),
+        );
+        expect(res1.totalHits, 3);
+        expect(spy.fieldLengthFetchCalls, 0);
+
+        // Touch d1 via search so d2/d3 become older, then add d4 -> evicts LRU
+        await executor.executeSearch(
+          RawSearchRequest(
+            rawQueryText: 'alpha',
+            query: SearchQuery.match('alpha'),
+            options: const SearchOptions(),
+            facets: const [],
+          ),
+        );
+        await executor.indexBatch([doc('d4', 'delta flutter')]);
+        expect(executor.docLengthCacheSize, 3);
+
+        // Removing d1 deletes it cleanly from both storage and LRU cache
+        await executor.remove('d1');
+        expect(executor.docLengthCacheSize, 2);
+
+        // Updating d4 changes its field length and keeps cache consistent
+        await executor.indexBatch([doc('d4', 'delta flutter extended words')]);
+        spy.resetCounts();
+        final afterUpdate = await executor.executeSearch(
+          RawSearchRequest(
+            rawQueryText: 'extended',
+            query: SearchQuery.match('extended'),
+            options: const SearchOptions(),
+            facets: const [],
+          ),
+        );
+        expect(afterUpdate.totalHits, 1);
+        expect(spy.fieldLengthFetchCalls, 0);
+
+        await executor.clear();
+        expect(executor.docLengthCacheSize, 0);
+        await spy.close();
+      },
+    );
+
+    test(
+      'pushes allowedDocIds into SqliteStorage postings queries across exact, prefix, fuzzy, and phrase searches',
+      () async {
+        final spy = _SpyFuzzyStorage(SqliteStorage.inMemory());
+        final search = FlutterLocalSearch.fromJsonList(
+          indexName: 'pushdown_filter',
+          facetFields: ['brand'],
+          storage: spy,
+          useIsolate: false,
+        );
+        await search.initialize();
+
+        await search.indexAll([
+          for (int i = 0; i < 40; i++)
+            {
+              'id': 'doc_$i',
+              'title': i == 3
+                  ? 'Apple titanium pro flagship'
+                  : 'Samsung titanium flagship smartphone $i',
+              'brand': i == 3 ? 'Apple' : 'Samsung',
+            },
+        ]);
+
+        spy.resetCounts();
+
+        // Exact + prefix + fuzzy filtered to brand == Apple (only doc_3)
+        final res = await search.search(
+          'titnium',
+          filters: [SearchFilter.equals('brand', 'Apple')],
+          options: const SearchOptions(fuzzy: true, prefix: true),
+        );
+
+        expect(res.totalHits, 1);
+        expect(res.hits.first.id, 'doc_3');
+        // Storage must have received allowedDocIds == {'doc_3'} and returned ONLY doc_3 postings
+        expect(spy.passedAllowedDocIds, isNotEmpty);
+        expect(
+          spy.passedAllowedDocIds.every(
+            (set) => set != null && set.length == 1 && set.contains('doc_3'),
+          ),
+          isTrue,
+        );
+        expect(spy.returnedPostingDocIds.every((id) => id == 'doc_3'), isTrue);
+
+        // Verify phrase query pushdown too
+        spy.resetCounts();
+        final phraseRes = await search.search(
+          '"titanium pro"',
+          filters: [SearchFilter.equals('brand', 'Apple')],
+        );
+        expect(phraseRes.totalHits, 1);
+        expect(phraseRes.hits.first.id, 'doc_3');
+        expect(spy.returnedPostingDocIds.every((id) => id == 'doc_3'), isTrue);
+
+        await search.close();
+      },
+    );
+  });
 }
 
 class _SpyFuzzyStorage implements StorageAdapter {
   final StorageAdapter _inner;
   int lengthWindowPostingsCalls = 0;
   int lengthWindowTermsCalls = 0;
+  int fieldLengthFetchCalls = 0;
   final List<List<String>> fetchedTermsBatches = [];
+  final List<Set<String>?> passedAllowedDocIds = [];
+  final List<String> returnedPostingDocIds = [];
 
   _SpyFuzzyStorage(this._inner);
 
   void resetCounts() {
     lengthWindowPostingsCalls = 0;
     lengthWindowTermsCalls = 0;
+    fieldLengthFetchCalls = 0;
     fetchedTermsBatches.clear();
+    passedAllowedDocIds.clear();
+    returnedPostingDocIds.clear();
   }
 
   @override
@@ -647,31 +792,59 @@ class _SpyFuzzyStorage implements StorageAdapter {
   @override
   Future<Map<String, Map<String, int>>> getDocumentFieldLengths(
     List<String> docIds,
-  ) => _inner.getDocumentFieldLengths(docIds);
+  ) {
+    fieldLengthFetchCalls++;
+    return _inner.getDocumentFieldLengths(docIds);
+  }
 
   @override
   Future<List<PostingRecord>> getPostingsForTerm(
     String term, {
     bool includePositions = true,
-  }) => _inner.getPostingsForTerm(term, includePositions: includePositions);
+    Set<String>? allowedDocIds,
+  }) async {
+    passedAllowedDocIds.add(allowedDocIds);
+    final res = await _inner.getPostingsForTerm(
+      term,
+      includePositions: includePositions,
+      allowedDocIds: allowedDocIds,
+    );
+    returnedPostingDocIds.addAll(res.map((p) => p.docId));
+    return res;
+  }
 
   @override
   Future<List<PostingRecord>> getPostingsForTerms(
     List<String> terms, {
     bool includePositions = true,
-  }) {
+    Set<String>? allowedDocIds,
+  }) async {
     fetchedTermsBatches.add(List<String>.from(terms));
-    return _inner.getPostingsForTerms(
+    passedAllowedDocIds.add(allowedDocIds);
+    final res = await _inner.getPostingsForTerms(
       terms,
       includePositions: includePositions,
+      allowedDocIds: allowedDocIds,
     );
+    returnedPostingDocIds.addAll(res.map((p) => p.docId));
+    return res;
   }
 
   @override
   Future<List<PostingRecord>> getPostingsForPrefix(
     String prefix, {
     bool includePositions = true,
-  }) => _inner.getPostingsForPrefix(prefix, includePositions: includePositions);
+    Set<String>? allowedDocIds,
+  }) async {
+    passedAllowedDocIds.add(allowedDocIds);
+    final res = await _inner.getPostingsForPrefix(
+      prefix,
+      includePositions: includePositions,
+      allowedDocIds: allowedDocIds,
+    );
+    returnedPostingDocIds.addAll(res.map((p) => p.docId));
+    return res;
+  }
 
   @override
   Future<List<PostingRecord>> getPostingsForLengthWindow(

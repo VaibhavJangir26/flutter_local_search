@@ -8,13 +8,20 @@ class PrefixMatcher {
 
   const PrefixMatcher();
 
-  /// Fetches postings for all terms starting with [prefix] from [storage].
+  /// Fetches postings for all terms starting with [prefix] from [storage],
+  /// optionally restricting results to [allowedDocIds] at the storage layer.
   Future<List<PostingRecord>> matchPrefix(
     StorageAdapter storage,
     String prefix, {
     bool includePositions = false,
+    Set<String>? allowedDocIds,
   }) async {
     if (prefix.isEmpty) return const [];
-    return storage.getPostingsForPrefix(prefix, includePositions: includePositions);
+    if (allowedDocIds != null && allowedDocIds.isEmpty) return const [];
+    return storage.getPostingsForPrefix(
+      prefix,
+      includePositions: includePositions,
+      allowedDocIds: allowedDocIds,
+    );
   }
 }

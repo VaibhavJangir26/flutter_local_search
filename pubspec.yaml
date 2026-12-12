@@ -3,7 +3,7 @@ description: >-
   Offline-first full-text search engine for Flutter and Dart with BM25F ranking,
   typo-tolerant fuzzy search, prefix autocomplete, phrase queries, facets, and
   SQLite WAL.
-version: 1.2.1
+version: 1.0.1
 repository: https://github.com/VaibhavJangir26/flutter_local_search
 issue_tracker: https://github.com/VaibhavJangir26/flutter_local_search/issues
 
