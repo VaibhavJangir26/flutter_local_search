@@ -21,18 +21,16 @@ import '../storage/storage_adapter.dart';
 import 'isolate_worker.dart';
 import 'search_core.dart';
 
-/// Deterministic FNV-1a + DJB2 hybrid ID generator so string indexes keep
-/// identical document IDs across app restarts and isolates.
-String _deterministicStringId(String input) {
-  int fnv = 0x811c9dc5;
-  int djb2 = 5381;
-  for (int i = 0; i < input.length; i++) {
-    final c = input.codeUnitAt(i);
-    fnv ^= c;
-    fnv = (fnv * 0x01000193) & 0xFFFFFFFF;
-    djb2 = ((djb2 << 5) + djb2 + c) & 0xFFFFFFFF;
-  }
-  return '${fnv.toRadixString(16)}_${djb2.toRadixString(16)}_${input.length}';
+class _JsonFactoryConfig {
+  final Set<String> facetFields;
+  final Map<String, double> fieldWeights;
+  final String Function(Map<String, dynamic> map)? customId;
+
+  const _JsonFactoryConfig({
+    required this.facetFields,
+    required this.fieldWeights,
+    this.customId,
+  });
 }
 
 /// Persisted state for a resumable batch import identified by [importId].
@@ -133,6 +131,8 @@ class FlutterLocalSearch<T> {
   SearchCoreExecutor? _directExecutor;
   IsolateWorker? _isolateWorker;
   bool _isInitialized = false;
+  final _JsonFactoryConfig? _jsonFactoryConfig;
+  final bool _isStringsFactory;
 
   late final LocalSearchIndex<T> index = LocalSearchIndex<T>._(this);
 
@@ -150,7 +150,29 @@ class FlutterLocalSearch<T> {
   }) : _storage = storage,
        _analyzer = analyzer ?? const StandardAnalyzer(),
        _scorer = scorer ?? const BM25FScorer(),
-       _customDbPath = customDbPath;
+       _customDbPath = customDbPath,
+       _jsonFactoryConfig = null,
+       _isStringsFactory = false;
+
+  FlutterLocalSearch._internal({
+    required this.indexName,
+    required this.id,
+    required this.fields,
+    required this.toJson,
+    required this.fromJson,
+    StorageAdapter? storage,
+    TextAnalyzer? analyzer,
+    BM25FScorer? scorer,
+    String? customDbPath,
+    this.useIsolate = true,
+    _JsonFactoryConfig? jsonFactoryConfig,
+    bool isStringsFactory = false,
+  }) : _storage = storage,
+       _analyzer = analyzer ?? const StandardAnalyzer(),
+       _scorer = scorer ?? const BM25FScorer(),
+       _customDbPath = customDbPath,
+       _jsonFactoryConfig = jsonFactoryConfig,
+       _isStringsFactory = isStringsFactory;
 
   /// Convenience factory for indexing dynamic JSON maps directly.
   /// Automatically indexes string keys as full-text fields, and numbers/booleans as filterable fields.
@@ -160,20 +182,21 @@ class FlutterLocalSearch<T> {
     List<String>? facetFields,
     Map<String, double>? fieldWeights,
     StorageAdapter? storage,
+    TextAnalyzer? analyzer,
     String? customDbPath,
     bool useIsolate = true,
   }) {
     final facetsSet = (facetFields ?? const []).toSet();
     final weights = fieldWeights ?? const {};
 
-    return FlutterLocalSearch<Map<String, dynamic>>(
+    return FlutterLocalSearch<Map<String, dynamic>>._internal(
       indexName: indexName,
       id:
           id ??
           (map) {
             final possibleId = map['id'] ?? map['_id'] ?? map['uuid'];
             if (possibleId != null) return possibleId.toString();
-            return _deterministicStringId(jsonEncode(map));
+            return RawDocumentInput.deterministicStringId(jsonEncode(map));
           },
       fields: (map) {
         final fieldMap = <String, SearchField>{};
@@ -199,8 +222,14 @@ class FlutterLocalSearch<T> {
       toJson: (map) => map,
       fromJson: (json) => json,
       storage: storage,
+      analyzer: analyzer,
       customDbPath: customDbPath,
       useIsolate: useIsolate,
+      jsonFactoryConfig: _JsonFactoryConfig(
+        facetFields: facetsSet,
+        fieldWeights: weights,
+        customId: id,
+      ),
     );
   }
 
@@ -208,18 +237,21 @@ class FlutterLocalSearch<T> {
   static FlutterLocalSearch<String> strings({
     required String indexName,
     StorageAdapter? storage,
+    TextAnalyzer? analyzer,
     String? customDbPath,
     bool useIsolate = true,
   }) {
-    return FlutterLocalSearch<String>(
+    return FlutterLocalSearch<String>._internal(
       indexName: indexName,
-      id: _deterministicStringId,
+      id: RawDocumentInput.deterministicStringId,
       fields: (s) => {'value': SearchField.text(s)},
       toJson: (s) => {'value': s},
       fromJson: (json) => json['value'] as String,
       storage: storage,
+      analyzer: analyzer,
       customDbPath: customDbPath,
       useIsolate: useIsolate,
+      isStringsFactory: true,
     );
   }
 
@@ -311,10 +343,32 @@ class FlutterLocalSearch<T> {
     required bool skipUnchanged,
   }) async {
     if (batch.isEmpty) return const BatchIndexReport(indexedCount: 0);
-    final inputs = [for (final item in batch) _toRawInput(item)];
-    if (_isolateWorker != null) {
-      return _isolateWorker!.indexBatch(inputs, skipUnchanged: skipUnchanged);
+    final worker = _isolateWorker;
+    if (worker != null) {
+      final jsonCfg = _jsonFactoryConfig;
+      if (jsonCfg != null) {
+        final maps = batch.cast<Map<String, dynamic>>();
+        final explicitIds = jsonCfg.customId != null
+            ? [for (final m in maps) jsonCfg.customId!(m)]
+            : null;
+        return worker.indexJsonBatch(
+          maps,
+          explicitIds: explicitIds,
+          facetFields: jsonCfg.facetFields,
+          fieldWeights: jsonCfg.fieldWeights,
+          skipUnchanged: skipUnchanged,
+        );
+      }
+      if (_isStringsFactory) {
+        return worker.indexStringBatch(
+          batch.cast<String>(),
+          skipUnchanged: skipUnchanged,
+        );
+      }
+      final inputs = [for (final item in batch) _toRawInput(item)];
+      return worker.indexBatch(inputs, skipUnchanged: skipUnchanged);
     }
+    final inputs = [for (final item in batch) _toRawInput(item)];
     return _directExecutor!.indexBatch(inputs, skipUnchanged: skipUnchanged);
   }
 
@@ -624,6 +678,7 @@ class FlutterLocalSearch<T> {
             postTag: options.highlightPostTag,
             maxSnippetLength: options.maxSnippetLength,
             maxSnippetsPerField: options.maxSnippetsPerField,
+            analyzer: _analyzer,
           )
         : null;
 

@@ -718,6 +718,135 @@ void main() {
       },
     );
   });
+
+  group('Priority 4-6: Offloaded Isolate Encoding, Top-K Heap & Stemming/Synonyms', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('fls_opt456_');
+    });
+
+    tearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test(
+      'fromJsonList and strings offload serialization to IsolateWorker with consistent content hashes, stemming, synonyms & highlighting',
+      () async {
+        final jsonDbPath = p.join(tempDir.path, 'json_offload.db');
+        final search = FlutterLocalSearch.fromJsonList(
+          indexName: 'json_offload',
+          customDbPath: jsonDbPath,
+          facetFields: ['category'],
+          analyzer: const StandardAnalyzer(
+            enableStemming: true,
+            synonyms: {
+              'laptop': ['notebook'],
+            },
+          ),
+          useIsolate: true,
+        );
+        await search.initialize();
+
+        // Includes items WITHOUT an explicit 'id' so deterministic ID hashing runs in IsolateWorker
+        final batchReport = await search.index.addDocuments([
+          {
+            'id': 'j1',
+            'title': 'Running Shoes Pro',
+            'description': 'Built for long runs with dual batteries',
+            'category': 'fitness',
+          },
+          {
+            'title': 'Lightweight Developer Laptop',
+            'description': 'Fast notebook for Flutter builds',
+            'category': 'computers',
+          },
+        ]);
+        expect(batchReport.indexedCount, 2);
+
+        // Incremental skipUnchanged works identically for offloaded fromJsonList
+        final updateReport = await search.index.updateDocuments([
+          {
+            'id': 'j1',
+            'title': 'Running Shoes Pro',
+            'description': 'Built for long runs with dual batteries',
+            'category': 'fitness',
+          },
+        ], skipUnchanged: true);
+        expect(updateReport.indexedCount, 0);
+        expect(updateReport.skippedCount, 1);
+
+        // Stemming query ('battery') matches 'batteries', and Highlighter highlights 'batteries'
+        final stemRes = await search.search(
+          'battery',
+          options: const SearchOptions(highlight: true),
+        );
+        expect(stemRes.totalHits, 1);
+        expect(stemRes.hits.first.id, 'j1');
+        expect(
+          stemRes.hits.first.highlights['description']!.first,
+          contains('<mark>batteries</mark>'),
+        );
+
+        // Synonym phrase query matches across synonym expansion at same position
+        final synPhrase = await search.search('"developer notebook"');
+        expect(synPhrase.totalHits, 1);
+        expect(synPhrase.hits.first.item['category'], 'computers');
+
+        await search.close();
+
+        // Also test FlutterLocalSearch.strings with IsolateWorker offloading
+        final strDbPath = p.join(tempDir.path, 'strings_offload.db');
+        final strSearch = FlutterLocalSearch.strings(
+          indexName: 'str_offload',
+          customDbPath: strDbPath,
+          analyzer: const StandardAnalyzer(enableStemming: true),
+          useIsolate: true,
+        );
+        await strSearch.initialize();
+        await strSearch.index.addDocuments([
+          'Flutter searching engine',
+          'Offline SQLite database',
+        ]);
+        final strRes = await strSearch.search('searches');
+        expect(strRes.items, ['Flutter searching engine']);
+        await strSearch.close();
+      },
+    );
+
+    test(
+      'BM25FScorer.selectTopK matches full deterministic sort across broad result sets and edge cases',
+      () {
+        const scorer = BM25FScorer();
+        final scores = <String, double>{
+          for (int i = 0; i < 1500; i++)
+            'doc_${i.toString().padLeft(4, '0')}': ((i * 37) % 100) / 10.0,
+        };
+
+        final fullSorted = scores.entries.toList()
+          ..sort((a, b) {
+            final cmp = b.value.compareTo(a.value);
+            return cmp != 0 ? cmp : a.key.compareTo(b.key);
+          });
+
+        // Broad query Top-20 with offset 10
+        final topSlice = scorer.selectTopK(scores, limit: 20, offset: 10);
+        final expectedSlice = fullSorted.skip(10).take(20).toList();
+        expect(topSlice.length, 20);
+        for (int i = 0; i < 20; i++) {
+          expect(topSlice[i].key, expectedSlice[i].key);
+          expect(topSlice[i].value, expectedSlice[i].value);
+        }
+
+        // Edge cases
+        expect(scorer.selectTopK(scores, limit: 0), isEmpty);
+        expect(scorer.selectTopK(scores, limit: 10, offset: 2000), isEmpty);
+        expect(scorer.selectTopK(const {}, limit: 10), isEmpty);
+      },
+    );
+  });
 }
 
 class _SpyFuzzyStorage implements StorageAdapter {

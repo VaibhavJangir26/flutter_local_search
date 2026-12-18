@@ -1,3 +1,12 @@
+## 1.1.0
+
+* **Offloaded `fromJsonList` & `strings` Serialization**:
+  * Raw JSON maps and strings are now sent directly to `IsolateWorker` (`indexJsonBatch` / `indexStringBatch`) so `jsonEncode`, deterministic ID hashing, and `SearchField` extraction execute completely off the UI isolate.
+* **Top-K Min-Heap Pruning & Precomputed BM25F Scoring**:
+  * Added `BM25FScorer.selectTopK` (bounded `O(N log K)` min-heap for offset/limit queries) and eliminated per-document `math.log` IDF recomputation and nested posting-list allocations.
+* **Optional English Stemming & Synonym Expansion**:
+  * Added `enableStemming` (e.g. `"running"` → `"run"`, `"batteries"` / `"battery"` → `"batteri"`) and position-preserving `synonyms` expansion on `StandardAnalyzer`, plus analyzer-aware highlighting in `Highlighter`.
+
 ## 1.0.1
 
 * **Query Performance & Storage Optimizations**:

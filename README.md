@@ -174,10 +174,10 @@ print(res.items); // ['flutter']
 
 ---
 
-## 13 Core Capabilities of flutter_local_search
+## 14 Core Capabilities of flutter_local_search
 
-### 1. Field-Weighted BM25F Relevance Ranking
-Boost high-signal fields (`SearchField.text(p.name, weight: 3.0)`) above body/description fields (`weight: 1.0`). Field weights and length normalization statistics are persisted across app restarts.
+### 1. Field-Weighted BM25F Relevance Ranking & Top-K Pruning
+Boost high-signal fields (`SearchField.text(p.name, weight: 3.0)`) above body/description fields (`weight: 1.0`). Uses precomputed IDF multipliers, a bounded `O(N log K)` Top-K min-heap for fast pagination on broad queries, and persisted field-length normalization stats across restarts.
 
 ### 2. Typo-Tolerant Fuzzy Search (Damerau-Levenshtein)
 Treats adjacent character transpositions (`"fluter"` → `"flutter"`, `"iphnoe"` → `"iphone"`) as **1 edit** with length-window pruning and relevance decay (exact matches outrank 1-typo matches, which outrank 2-typo matches):
@@ -261,8 +261,8 @@ final query = SearchQuery.match('laptop')
 final resB = await search.searchQuery(query);
 ```
 
-### 9. Background Isolate Worker (Zero UI Jank)
-With `useIsolate: true` (default for disk-backed SQLite), indexing and searching run on a dedicated background `IsolateWorker` so scrolling and animations never drop frames.
+### 9. Background Isolate Worker & Off-Thread JSON Encoding (Zero UI Jank)
+With `useIsolate: true` (default for disk-backed SQLite), indexing, tokenization, `fromJsonList` / `strings` serialization, and search queries run on a dedicated background `IsolateWorker` so scrolling and animations never drop frames.
 
 ### 10. Persistent SQLite WAL & Fast Cold Reopen
 Runs SQLite in **Write-Ahead Logging (WAL)** mode and persists corpus metadata/lengths so reopening an indexed database on cold launch is near-instant.
@@ -308,7 +308,24 @@ if (page1.hasMore) {
 }
 ```
 
-### 13. Built-In Reactive & Empty-State Flutter Widgets
+### 13. Optional English Stemming & Synonym Expansion (`StandardAnalyzer`)
+Improve search recall without relying only on fuzzy typos by enabling inflection normalization (`"running"` → `"run"`, `"batteries"` ↔ `"battery"`) and position-preserving synonyms (`"notebook"` matching `"laptop"` even inside exact phrase queries):
+
+```dart
+final smartSearch = FlutterLocalSearch<Product>(
+  indexName: 'smart_catalog',
+  analyzer: const StandardAnalyzer(
+    enableStemming: true,
+    synonyms: {
+      'laptop': ['notebook', 'ultrabook'],
+      'phone': ['smartphone', 'mobile'],
+    },
+  ),
+  // id, fields, toJson, fromJson...
+);
+```
+
+### 14. Built-In Reactive & Empty-State Flutter Widgets
 Handles loading states, empty searches, and filter resets out of the box—or check `response.isEmpty` / `response.isNotEmpty` in your own UI:
 
 ```dart
@@ -343,26 +360,27 @@ LocalSearchResultBuilder<Product>(
 
 ## 10,000-Document Verified Benchmark
 
-Measured via `flutter test test/benchmark_10k_test.dart` with disk-persisted SQLite WAL storage and the background `IsolateWorker`:
+Measured via `flutter test test/benchmark_10k_test.dart` with disk-persisted SQLite WAL storage, LRU field-length cache, filter pushdown, Top-K pruning, and `IsolateWorker`:
 
 | Operation                                    | Dataset Size | Measured Latency |
 |----------------------------------------------|---|---|
-| Batch `indexAll` (single WAL transaction)    | 10,000 docs | **859 ms** |
-| Exact Query + Range Filter + Facets          | 10,000 docs | **32 ms** |
-| Prefix Autocomplete (10,000 matches)         | 10,000 docs | **44 ms** |
+| Batch `indexAll` (WAL transaction)           | 10,000 docs | **1,071 ms** |
+| Exact Query + Range Filter + Facets          | 10,000 docs | **17 ms** |
+| Prefix Autocomplete (10,000 matches)         | 10,000 docs | **21 ms** *(**14 ms** warm LRU)* |
+| Two-Step Fuzzy Typo Search + Filter          | 10,000 docs | **8 ms** |
 | Incremental Single-Doc `upsert`              | 10,000 docs | **8 ms** |
-| Cold-Start Reopen + Query                    | 10,000 docs | **3 ms** |
+| Cold-Start Reopen + Query                    | 10,000 docs | **4 ms** |
 
 ---
 
 ## Developer & AI Search FAQ
 
 * **How do I implement offline full-text search in Flutter without a backend or Algolia?**
-  Use `flutter_local_search`: pass your `List<T>` or `List<Map<String, dynamic>>` via `FlutterLocalSearch<T>` or `FlutterLocalSearch.fromJsonList()`, and search offline using SQLite WAL in a background Isolate.
-* **How do I add typo-tolerant fuzzy search and autocomplete to Flutter?**
-  Enable `SearchOptions(fuzzy: true, maxEditDistance: 2, prefix: true)` to combine Damerau-Levenshtein typo matching with SQLite B-tree prefix scanning.
+  Use `flutter_local_search`: pass your `List<T>` or `List<Map<String, dynamic>>` via `FlutterLocalSearch<T>` or `FlutterLocalSearch.fromJsonList()`, and search offline using SQLite WAL in a background Isolate (`~8–21 ms` across 10,000 documents).
+* **Does `flutter_local_search` support typo-tolerant fuzzy search, stemming, synonyms, and autocomplete?**
+  Yes. Enable `SearchOptions(fuzzy: true, maxEditDistance: 2, prefix: true)` for Damerau-Levenshtein typo tolerance and B-tree prefix autocomplete, and pass `StandardAnalyzer(enableStemming: true, synonyms: {...})` for word-stem and synonym matching with analyzer-aware snippet highlighting.
 * **How is `flutter_local_search` different from SQLite `LIKE '%term%'` or raw FTS5?**
-  Unlike `LIKE`, `flutter_local_search` uses an inverted index with BM25F field boosting, typo tolerance, positional phrases, live facet counts, snippet highlighting, and direct hydration back into typed Dart objects `T`.
+  Unlike `LIKE`, `flutter_local_search` uses an inverted index with BM25F field boosting, Top-K pruning, stemming & synonyms, two-step fuzzy tolerance, positional phrases, SQL-pushed range/facet filters, cooperative search cancellation, and direct hydration back into typed Dart objects `T`.
 
 ---
 

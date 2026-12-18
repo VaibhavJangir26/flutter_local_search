@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import '../analyzer/text_analyzer.dart';
+
 /// Character span of a matched whole-word term within a source string.
 class HighlightMatch {
   /// Normalized matched term text.
@@ -39,6 +41,7 @@ class Highlighter {
   final String postTag;
   final int maxSnippetLength;
   final int maxSnippetsPerField;
+  final TextAnalyzer? analyzer;
 
   static final RegExp _wordPattern = RegExp(r'[\p{L}\p{N}]+', unicode: true);
 
@@ -47,6 +50,7 @@ class Highlighter {
     this.postTag = '</mark>',
     this.maxSnippetLength = 120,
     this.maxSnippetsPerField = 3,
+    this.analyzer,
   });
 
   /// Extracts both contextual [snippets] (optionally tagged) and exact whole-word
@@ -73,9 +77,16 @@ class Highlighter {
     }
 
     final matchSpans = <HighlightMatch>[];
+    final wordAnalyzer = analyzer;
     for (final m in _wordPattern.allMatches(sourceText)) {
-      final word = m.group(0)!.toLowerCase();
-      if (normalizedTerms.contains(word)) {
+      final rawWord = m.group(0)!;
+      final word = rawWord.toLowerCase();
+      var isMatch = normalizedTerms.contains(word);
+      if (!isMatch && wordAnalyzer != null) {
+        final analyzed = wordAnalyzer.analyze(rawWord);
+        isMatch = analyzed.any((t) => normalizedTerms.contains(t.term));
+      }
+      if (isMatch) {
         matchSpans.add(HighlightMatch(term: word, start: m.start, end: m.end));
       }
     }
