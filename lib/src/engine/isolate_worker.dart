@@ -44,6 +44,29 @@ class _IndexBatchPayload {
   const _IndexBatchPayload(this.inputs, this.skipUnchanged);
 }
 
+class _IndexJsonBatchPayload {
+  final List<Map<String, dynamic>> maps;
+  final List<String>? explicitIds;
+  final Set<String> facetFields;
+  final Map<String, double> fieldWeights;
+  final bool skipUnchanged;
+
+  const _IndexJsonBatchPayload({
+    required this.maps,
+    this.explicitIds,
+    required this.facetFields,
+    required this.fieldWeights,
+    required this.skipUnchanged,
+  });
+}
+
+class _IndexStringBatchPayload {
+  final List<String> strings;
+  final bool skipUnchanged;
+
+  const _IndexStringBatchPayload(this.strings, this.skipUnchanged);
+}
+
 class _MetadataEntryPayload {
   final String key;
   final String value;
@@ -156,6 +179,39 @@ class IsolateWorker {
     return _send<BatchIndexReport>(
       'indexBatch',
       _IndexBatchPayload(inputs, skipUnchanged),
+    );
+  }
+
+  /// Indexes raw JSON maps on the background isolate, offloading `jsonEncode`
+  /// and [SearchField] extraction completely off the UI isolate.
+  Future<BatchIndexReport> indexJsonBatch(
+    List<Map<String, dynamic>> maps, {
+    List<String>? explicitIds,
+    required Set<String> facetFields,
+    required Map<String, double> fieldWeights,
+    bool skipUnchanged = false,
+  }) {
+    return _send<BatchIndexReport>(
+      'indexJsonBatch',
+      _IndexJsonBatchPayload(
+        maps: maps,
+        explicitIds: explicitIds,
+        facetFields: facetFields,
+        fieldWeights: fieldWeights,
+        skipUnchanged: skipUnchanged,
+      ),
+    );
+  }
+
+  /// Indexes plain strings on the background isolate, offloading `jsonEncode`,
+  /// deterministic ID generation, and [SearchField] creation off the UI isolate.
+  Future<BatchIndexReport> indexStringBatch(
+    List<String> strings, {
+    bool skipUnchanged = false,
+  }) {
+    return _send<BatchIndexReport>(
+      'indexStringBatch',
+      _IndexStringBatchPayload(strings, skipUnchanged),
     );
   }
 
@@ -294,6 +350,32 @@ class IsolateWorker {
               final p = message.payload as _IndexBatchPayload;
               result = await executor.indexBatch(
                 p.inputs,
+                skipUnchanged: p.skipUnchanged,
+              );
+            case 'indexJsonBatch':
+              final p = message.payload as _IndexJsonBatchPayload;
+              final inputs = [
+                for (int i = 0; i < p.maps.length; i++)
+                  RawDocumentInput.fromDynamicJson(
+                    p.maps[i],
+                    explicitId: p.explicitIds != null
+                        ? p.explicitIds![i]
+                        : null,
+                    facetFields: p.facetFields,
+                    fieldWeights: p.fieldWeights,
+                  ),
+              ];
+              result = await executor.indexBatch(
+                inputs,
+                skipUnchanged: p.skipUnchanged,
+              );
+            case 'indexStringBatch':
+              final p = message.payload as _IndexStringBatchPayload;
+              final inputs = [
+                for (final s in p.strings) RawDocumentInput.fromPlainString(s),
+              ];
+              result = await executor.indexBatch(
+                inputs,
                 skipUnchanged: p.skipUnchanged,
               );
             case 'remove':

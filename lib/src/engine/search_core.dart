@@ -365,23 +365,25 @@ class SearchCoreExecutor {
       docScores.removeWhere((docId, _) => !matchingFilterIds.contains(docId));
     }
 
-    // Strict deterministic total ordering: (score DESC, docId ASC) for reliable cursors
-    final sortedEntries = docScores.entries.toList()
-      ..sort((a, b) {
-        final scoreCmp = b.value.compareTo(a.value);
-        return scoreCmp != 0 ? scoreCmp : a.key.compareTo(b.key);
-      });
-
-    final totalHits = sortedEntries.length;
+    final totalHits = docScores.length;
     final limit = request.options.limit < 0 ? 0 : request.options.limit;
     final offset = request.options.offset < 0 ? 0 : request.options.offset;
     final parsedCursor = _SearchCursor.decode(request.options.cursor);
 
-    final List<MapEntry<String, double>> afterCursor;
+    final List<MapEntry<String, double>> pagedEntries;
+    final bool hasMore;
+
     if (parsedCursor != null) {
+      // Strict deterministic total ordering: (score DESC, docId ASC) for reliable cursors
+      final sortedEntries = docScores.entries.toList()
+        ..sort((a, b) {
+          final scoreCmp = b.value.compareTo(a.value);
+          return scoreCmp != 0 ? scoreCmp : a.key.compareTo(b.key);
+        });
       final anchorIdx = sortedEntries.indexWhere(
         (e) => e.key == parsedCursor.docId,
       );
+      final List<MapEntry<String, double>> afterCursor;
       if (anchorIdx != -1) {
         // Prefer exact anchor docId when still present so corpus IDF/avgLen
         // shifts from concurrent inserts do not invalidate raw score cursors.
@@ -395,12 +397,14 @@ class SearchCoreExecutor {
           return false;
         }).toList();
       }
+      pagedEntries = afterCursor.take(limit).toList();
+      hasMore = afterCursor.length > pagedEntries.length;
     } else {
-      afterCursor = sortedEntries.skip(offset).toList();
+      // Fast Top-K bounded min-heap avoids full O(N log N) sort on broad queries
+      pagedEntries = scorer.selectTopK(docScores, limit: limit, offset: offset);
+      hasMore = (offset + pagedEntries.length) < totalHits;
     }
 
-    final pagedEntries = afterCursor.take(limit).toList();
-    final hasMore = afterCursor.length > pagedEntries.length;
     final nextCursor = hasMore && pagedEntries.isNotEmpty
         ? _SearchCursor.encode(pagedEntries.last.value, pagedEntries.last.key)
         : null;
