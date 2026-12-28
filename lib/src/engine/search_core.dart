@@ -10,6 +10,7 @@ import '../index/prefix_matcher.dart';
 import '../models/search_cancellation.dart';
 import '../models/search_options.dart';
 import '../models/search_response.dart';
+import '../models/search_sort.dart';
 import '../query/search_query.dart';
 import '../storage/storage_adapter.dart';
 import '../storage/storage_records.dart';
@@ -369,17 +370,53 @@ class SearchCoreExecutor {
     final limit = request.options.limit < 0 ? 0 : request.options.limit;
     final offset = request.options.offset < 0 ? 0 : request.options.offset;
     final parsedCursor = _SearchCursor.decode(request.options.cursor);
+    final sortCriteria = request.options.sortBy;
+    final hasFieldSort = sortCriteria.any((s) => s.type == SortFieldType.field);
+
+    // Preload documents once when sorting by structured fields so we reuse them for hits
+    Map<String, DocumentRecord>? prefetchedDocMap;
+    if (hasFieldSort) {
+      final candidateDocs = await storage.getDocuments(docScores.keys.toList());
+      _checkCancelled(isCancelled);
+      prefetchedDocMap = {for (final d in candidateDocs) d.docId: d};
+    }
+
+    int compareEntries(MapEntry<String, double> a, MapEntry<String, double> b) {
+      for (final criterion in sortCriteria) {
+        int cmp = 0;
+        if (criterion.type == SortFieldType.relevance) {
+          cmp = criterion.descending
+              ? b.value.compareTo(a.value)
+              : a.value.compareTo(b.value);
+        } else if (criterion.field != null && prefetchedDocMap != null) {
+          final fieldName = criterion.field!;
+          final valA = prefetchedDocMap[a.key]?.structuredData[fieldName];
+          final valB = prefetchedDocMap[b.key]?.structuredData[fieldName];
+          cmp = _compareFieldValues(
+            valA,
+            valB,
+            descending: criterion.descending,
+          );
+        }
+        if (cmp != 0) return cmp;
+      }
+      // Deterministic final tie-breaker
+      return a.key.compareTo(b.key);
+    }
 
     final List<MapEntry<String, double>> pagedEntries;
     final bool hasMore;
 
     if (parsedCursor != null) {
-      // Strict deterministic total ordering: (score DESC, docId ASC) for reliable cursors
       final sortedEntries = docScores.entries.toList()
-        ..sort((a, b) {
-          final scoreCmp = b.value.compareTo(a.value);
-          return scoreCmp != 0 ? scoreCmp : a.key.compareTo(b.key);
-        });
+        ..sort(
+          sortCriteria.isEmpty
+              ? (a, b) {
+                  final scoreCmp = b.value.compareTo(a.value);
+                  return scoreCmp != 0 ? scoreCmp : a.key.compareTo(b.key);
+                }
+              : compareEntries,
+        );
       final anchorIdx = sortedEntries.indexWhere(
         (e) => e.key == parsedCursor.docId,
       );
@@ -388,7 +425,7 @@ class SearchCoreExecutor {
         // Prefer exact anchor docId when still present so corpus IDF/avgLen
         // shifts from concurrent inserts do not invalidate raw score cursors.
         afterCursor = sortedEntries.sublist(anchorIdx + 1);
-      } else {
+      } else if (sortCriteria.isEmpty) {
         afterCursor = sortedEntries.where((entry) {
           if (entry.value < parsedCursor.score) return true;
           if (entry.value == parsedCursor.score) {
@@ -396,12 +433,18 @@ class SearchCoreExecutor {
           }
           return false;
         }).toList();
+      } else {
+        afterCursor = const [];
       }
       pagedEntries = afterCursor.take(limit).toList();
       hasMore = afterCursor.length > pagedEntries.length;
-    } else {
+    } else if (sortCriteria.isEmpty) {
       // Fast Top-K bounded min-heap avoids full O(N log N) sort on broad queries
       pagedEntries = scorer.selectTopK(docScores, limit: limit, offset: offset);
+      hasMore = (offset + pagedEntries.length) < totalHits;
+    } else {
+      final sortedEntries = docScores.entries.toList()..sort(compareEntries);
+      pagedEntries = sortedEntries.skip(offset).take(limit).toList();
       hasMore = (offset + pagedEntries.length) < totalHits;
     }
 
@@ -409,11 +452,15 @@ class SearchCoreExecutor {
         ? _SearchCursor.encode(pagedEntries.last.value, pagedEntries.last.key)
         : null;
 
-    final pagedIds = pagedEntries.map((e) => e.key).toList();
-    final docs = await storage.getDocuments(pagedIds);
-    _checkCancelled(isCancelled);
-
-    final docMap = {for (final d in docs) d.docId: d};
+    final Map<String, DocumentRecord> docMap;
+    if (prefetchedDocMap != null) {
+      docMap = prefetchedDocMap;
+    } else {
+      final pagedIds = pagedEntries.map((e) => e.key).toList();
+      final docs = await storage.getDocuments(pagedIds);
+      _checkCancelled(isCancelled);
+      docMap = {for (final d in docs) d.docId: d};
+    }
 
     final hits = <RawSearchHit>[];
     for (final entry in pagedEntries) {
@@ -450,6 +497,29 @@ class SearchCoreExecutor {
       queryTimeMs: stopwatch.elapsedMilliseconds,
       nextCursor: nextCursor,
     );
+  }
+
+  static int _compareFieldValues(
+    dynamic a,
+    dynamic b, {
+    required bool descending,
+  }) {
+    if (a == null && b == null) return 0;
+    // Always place null/missing values last (SQL NULLS LAST semantics)
+    if (a == null) return 1;
+    if (b == null) return -1;
+
+    final int baseCmp;
+    if (a is num && b is num) {
+      baseCmp = a.compareTo(b);
+    } else if (a is bool && b is bool) {
+      baseCmp = (a ? 1 : 0).compareTo(b ? 1 : 0);
+    } else {
+      baseCmp = a.toString().toLowerCase().compareTo(
+        b.toString().toLowerCase(),
+      );
+    }
+    return descending ? -baseCmp : baseCmp;
   }
 
   Future<_NodeEvaluation> _evaluateNode({

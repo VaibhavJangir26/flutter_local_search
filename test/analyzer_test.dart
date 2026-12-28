@@ -101,45 +101,109 @@ void main() {
       },
     );
 
-    test('optional English stemming normalizes inflections without corrupting tech terms',
+    test(
+      'optional English stemming normalizes inflections without corrupting tech terms',
+      () {
+        const stemmed = StandardAnalyzer(enableStemming: true);
+
+        final tokens = stemmed.analyze(
+          'Running searches for batteries and phones on macOS iOS Linux',
+        );
+        final terms = tokens.map((t) => t.term).toList();
+        expect(terms, containsAll(['run', 'search', 'batteri', 'phone']));
+        expect(terms, containsAll(['macos', 'ios', 'linux']));
+
+        // Singular & plural unify to the exact same stem
+        expect(
+          stemmed.analyze('Battery').first.term,
+          stemmed.analyze('batteries').first.term,
+        );
+        expect(
+          stemmed.analyze('runs').first.term,
+          stemmed.analyze('running').first.term,
+        );
+      },
+    );
+
+    test(
+      'optional synonym expansion shares token positions for phrase queries',
+      () {
+        const synAnalyzer = StandardAnalyzer(
+          enableStemming: true,
+          synonyms: {
+            'laptop': ['notebook', 'ultrabook'],
+            'js': ['javascript'],
+          },
+        );
+
+        final tokens = synAnalyzer.analyze('Fast laptop');
+        // 'fast' at pos 0, 'laptop' + 'notebook' + 'ultrabook' all at pos 1
+        expect(tokens[0].term, 'fast');
+        expect(tokens[0].position, 0);
+
+        final pos1Terms = tokens
+            .where((t) => t.position == 1)
+            .map((t) => t.term);
+        expect(pos1Terms, containsAll(['laptop', 'notebook', 'ultrabook']));
+      },
+    );
+
+    test(
+      'optional diacritic folding normalizes Latin accents without affecting ASCII',
+      () {
+        const folded = StandardAnalyzer(
+          normalizeDiacritics: true,
+          enableStemming: true,
+          synonyms: {
+            'résumé': ['cv'],
+          },
+        );
+
+        final tokens = folded.analyze('Café Résumé naïve São Paulo Straße');
+        final terms = tokens.map((t) => t.term).toList();
+        expect(
+          terms,
+          containsAll([
+            'cafe',
+            'resume',
+            'cv',
+            'naive',
+            'sao',
+            'paulo',
+            'strasse',
+          ]),
+        );
+
+        // Default analyzer keeps original Unicode untouched for backward compatibility
+        expect(analyzer.analyze('Café').first.term, 'café');
+
+        // Pure ASCII fast path returns identical string instance
+        expect(StandardAnalyzer.foldDiacritics('flutter'), 'flutter');
+      },
+    );
+
+    test('optional diacritic folding normalizes Latin accents without affecting ASCII',
         () {
-      const stemmed = StandardAnalyzer(enableStemming: true);
-
-      final tokens = stemmed.analyze(
-        'Running searches for batteries and phones on macOS iOS Linux',
-      );
-      final terms = tokens.map((t) => t.term).toList();
-      expect(terms, containsAll(['run', 'search', 'batteri', 'phone']));
-      expect(terms, containsAll(['macos', 'ios', 'linux']));
-
-      // Singular & plural unify to the exact same stem
-      expect(
-        stemmed.analyze('Battery').first.term,
-        stemmed.analyze('batteries').first.term,
-      );
-      expect(
-        stemmed.analyze('runs').first.term,
-        stemmed.analyze('running').first.term,
-      );
-    });
-
-    test('optional synonym expansion shares token positions for phrase queries',
-        () {
-      const synAnalyzer = StandardAnalyzer(
+      const folded = StandardAnalyzer(
+        normalizeDiacritics: true,
         enableStemming: true,
         synonyms: {
-          'laptop': ['notebook', 'ultrabook'],
-          'js': ['javascript'],
+          'résumé': ['cv'],
         },
       );
 
-      final tokens = synAnalyzer.analyze('Fast laptop');
-      // 'fast' at pos 0, 'laptop' + 'notebook' + 'ultrabook' all at pos 1
-      expect(tokens[0].term, 'fast');
-      expect(tokens[0].position, 0);
+      final tokens = folded.analyze('Café Résumé naïve São Paulo Straße');
+      final terms = tokens.map((t) => t.term).toList();
+      expect(
+        terms,
+        containsAll(['cafe', 'resume', 'cv', 'naive', 'sao', 'paulo', 'strasse']),
+      );
 
-      final pos1Terms = tokens.where((t) => t.position == 1).map((t) => t.term);
-      expect(pos1Terms, containsAll(['laptop', 'notebook', 'ultrabook']));
+      // Default analyzer keeps original Unicode untouched for backward compatibility
+      expect(analyzer.analyze('Café').first.term, 'café');
+
+      // Pure ASCII fast path returns identical string instance
+      expect(StandardAnalyzer.foldDiacritics('flutter'), 'flutter');
     });
   });
 }

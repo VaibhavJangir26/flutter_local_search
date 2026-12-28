@@ -2,7 +2,13 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_local_search/flutter_local_search.dart';
+import 'package:flutter_local_search/src/engine/isolate_worker_stub.dart'
+    as web_worker;
+import 'package:flutter_local_search/src/engine/platform_support_stub.dart'
+    as web_platform;
 import 'package:flutter_local_search/src/engine/search_core.dart';
+import 'package:flutter_local_search/src/storage/sqlite_storage_stub.dart'
+    as web_sqlite;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart' as sq;
@@ -844,6 +850,221 @@ void main() {
         expect(scorer.selectTopK(scores, limit: 0), isEmpty);
         expect(scorer.selectTopK(scores, limit: 10, offset: 2000), isEmpty);
         expect(scorer.selectTopK(const {}, limit: 10), isEmpty);
+      },
+    );
+  });
+
+  group('v1.2.0: Web Fallback Stubs, Custom Sorting & Diacritic Folding', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('fls_v120_');
+    });
+
+    tearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test(
+      'Web stubs provide full MemoryStorage parity and fail fast on IsolateWorker.start',
+      () async {
+        expect(web_platform.kSupportsNativeStorage, isFalse);
+        expect(await web_platform.resolveDefaultDbPath('notes'), 'notes.db');
+        final defaultStorage = web_platform.createDefaultStorage('notes.db');
+        expect(defaultStorage, isA<MemoryStorage>());
+
+        final stubSqlite = web_sqlite.SqliteStorage.inMemory();
+        expect(stubSqlite.isNativeSqlite, isFalse);
+        final webSearch = FlutterLocalSearch.fromJsonList(
+          indexName: 'web_stub_test',
+          facetFields: ['category'],
+          storage: stubSqlite,
+          useIsolate: false,
+        );
+        await webSearch.initialize();
+        await webSearch.indexAll([
+          {'id': 'w1', 'title': 'Flutter Web Search', 'category': 'web'},
+          {'id': 'w2', 'title': 'Offline Mobile App', 'category': 'mobile'},
+        ]);
+        final webRes = await webSearch.search(
+          'fluter',
+          facets: ['category'],
+          options: const SearchOptions(fuzzy: true, maxEditDistance: 1),
+        );
+        expect(webRes.totalHits, 1);
+        expect(webRes.hits.first.id, 'w1');
+        expect(webRes.facetCounts['category']?['web'], 1);
+        await webSearch.close();
+
+        final stubWorker = web_worker.IsolateWorker(
+          dbPath: 'unused.db',
+          analyzer: const StandardAnalyzer(),
+          scorer: const BM25FScorer(),
+        );
+        expect(stubWorker.isRunning, isFalse);
+        await expectLater(stubWorker.start, throwsUnsupportedError);
+        await stubWorker.stop();
+      },
+    );
+
+    test(
+      'custom sortBy supports numeric, boolean, string, multi-field, NULLS LAST, and pagination on SQLite WAL + IsolateWorker',
+      () async {
+        final dbPath = p.join(tempDir.path, 'sort_test.db');
+        final search = FlutterLocalSearch.fromJsonList(
+          indexName: 'sort_products',
+          customDbPath: dbPath,
+          facetFields: ['brand'],
+          useIsolate: true,
+        );
+        await search.initialize();
+
+        await search.indexAll([
+          {
+            'id': 'p1',
+            'title': 'Alpha Phone',
+            'brand': 'Sony',
+            'price': 500,
+            'inStock': false,
+          },
+          {
+            'id': 'p2',
+            'title': 'Beta Phone',
+            'brand': 'Apple',
+            'price': 900,
+            'inStock': true,
+          },
+          {
+            'id': 'p3',
+            'title': 'Gamma Phone',
+            'brand': 'Google',
+            'price': 300,
+            'inStock': true,
+          },
+          {
+            'id': 'p4',
+            'title': 'Delta Phone',
+            'brand': 'Bose',
+            // Missing price to verify NULLS LAST in both ASC and DESC
+            'inStock': true,
+          },
+        ]);
+
+        // 1. Numeric price ascending (NULLS LAST)
+        final priceAsc = await search.search(
+          'phone',
+          options: SearchOptions(sortBy: [SearchSort.field('price')]),
+        );
+        expect(priceAsc.hits.map((h) => h.id).toList(), [
+          'p3',
+          'p1',
+          'p2',
+          'p4',
+        ]);
+
+        // 2. Numeric price descending (NULLS LAST still puts p4 last!)
+        final priceDesc = await search.search(
+          'phone',
+          options: SearchOptions(
+            sortBy: [SearchSort.field('price', descending: true)],
+          ),
+        );
+        expect(priceDesc.hits.map((h) => h.id).toList(), [
+          'p2',
+          'p1',
+          'p3',
+          'p4',
+        ]);
+
+        // 3. Multi-field sort: inStock DESC, then price ASC (NULLS LAST)
+        final multiSort = await search.search(
+          'phone',
+          options: SearchOptions(
+            sortBy: [
+              SearchSort.field('inStock', descending: true),
+              SearchSort.field('price'),
+            ],
+          ),
+        );
+        expect(multiSort.hits.map((h) => h.id).toList(), [
+          'p3',
+          'p2',
+          'p4',
+          'p1',
+        ]);
+
+        // 4. Facet/string alphabetical sort
+        final brandAsc = await search.search(
+          'phone',
+          options: SearchOptions(sortBy: [SearchSort.field('brand')]),
+        );
+        expect(brandAsc.hits.map((h) => h.item['brand']).toList(), [
+          'Apple',
+          'Bose',
+          'Google',
+          'Sony',
+        ]);
+
+        // 5. Cursor pagination works seamlessly with custom sortBy
+        final page1 = await search.search(
+          'phone',
+          options: SearchOptions(limit: 2, sortBy: [SearchSort.field('price')]),
+        );
+        expect(page1.hits.map((h) => h.id).toList(), ['p3', 'p1']);
+        expect(page1.hasMore, isTrue);
+
+        final page2 = await search.search(
+          'phone',
+          options: SearchOptions(
+            limit: 2,
+            cursor: page1.nextCursor,
+            sortBy: [SearchSort.field('price')],
+          ),
+        );
+        expect(page2.hits.map((h) => h.id).toList(), ['p2', 'p4']);
+        expect(page2.hasMore, isFalse);
+
+        await search.close();
+      },
+    );
+
+    test(
+      'end-to-end diacritic folding matches accented text and highlights original accented words',
+      () async {
+        final search = FlutterLocalSearch.fromJsonList(
+          indexName: 'diacritics_e2e',
+          analyzer: const StandardAnalyzer(normalizeDiacritics: true),
+          storage: MemoryStorage(),
+          useIsolate: false,
+        );
+        await search.initialize();
+
+        await search.indexAll([
+          {
+            'id': 'c1',
+            'title': 'Café Résumé Guide',
+            'body': 'Best naïve São Paulo coffee shops.',
+          },
+        ]);
+
+        final res = await search.search(
+          'cafe resume',
+          options: const SearchOptions(highlight: true),
+        );
+        expect(res.totalHits, 1);
+        expect(res.hits.first.id, 'c1');
+        expect(
+          res.hits.first.highlights['title']!.first,
+          contains('<mark>Café</mark>'),
+        );
+        expect(
+          res.hits.first.highlights['title']!.first,
+          contains('<mark>Résumé</mark>'),
+        );
+
+        await search.close();
       },
     );
   });

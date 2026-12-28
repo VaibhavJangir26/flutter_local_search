@@ -1,9 +1,6 @@
 // ignore_for_file: prefer_initializing_formals
 import 'dart:convert';
 
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
-
 import '../analyzer/standard_analyzer.dart';
 import '../analyzer/text_analyzer.dart';
 import '../index/bm25f_scorer.dart';
@@ -16,9 +13,12 @@ import '../models/search_options.dart';
 import '../models/search_response.dart';
 import '../query/query_parser.dart';
 import '../query/search_query.dart';
-import '../storage/sqlite_storage.dart';
+import '../storage/sqlite_storage_stub.dart'
+    if (dart.library.io) '../storage/sqlite_storage.dart';
 import '../storage/storage_adapter.dart';
-import 'isolate_worker.dart';
+import 'isolate_worker_stub.dart' if (dart.library.io) 'isolate_worker.dart';
+import 'platform_support_stub.dart'
+    if (dart.library.io) 'platform_support_io.dart';
 import 'search_core.dart';
 
 class _JsonFactoryConfig {
@@ -277,27 +277,19 @@ class FlutterLocalSearch<T> {
   }
 
   /// Initializes the storage engine or background [IsolateWorker].
-  /// If no [storage] was passed, resolves the application documents directory
-  /// and opens an optimized SQLite WAL database.
+  ///
+  /// On native platforms (iOS, Android, macOS, Windows, Linux), opens a
+  /// persistent SQLite WAL database when no [storage] is passed.
+  /// On Web, automatically uses [MemoryStorage] on the main isolate.
   Future<void> initialize() async {
     if (_isInitialized) return;
 
     String? fileDbPath;
 
     if (_storage == null) {
-      if (_customDbPath != null) {
-        fileDbPath = _customDbPath;
-      } else {
-        try {
-          final dir = await getApplicationDocumentsDirectory();
-          fileDbPath = p.join(dir.path, '$indexName.db');
-        } catch (_) {
-          // Fallback when path_provider is unavailable (pure Dart VM / CLI tests)
-          fileDbPath = '$indexName.db';
-        }
-      }
+      fileDbPath = _customDbPath ?? await resolveDefaultDbPath(indexName);
 
-      if (useIsolate) {
+      if (kSupportsNativeStorage && useIsolate) {
         _isolateWorker = IsolateWorker(
           dbPath: fileDbPath,
           analyzer: _analyzer,
@@ -308,8 +300,9 @@ class FlutterLocalSearch<T> {
         return;
       }
 
-      _storage = SqliteStorage(dbPath: fileDbPath);
-    } else if (_storage is SqliteStorage &&
+      _storage = createDefaultStorage(fileDbPath);
+    } else if (kSupportsNativeStorage &&
+        _storage is SqliteStorage &&
         (_storage as SqliteStorage).dbPath != null &&
         useIsolate) {
       fileDbPath = (_storage as SqliteStorage).dbPath!;

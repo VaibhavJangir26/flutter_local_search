@@ -1,3 +1,12 @@
+## 1.2.0
+
+* **Flutter Web Support (6/6 Platforms)**:
+  * Added conditional imports/exports (`if (dart.library.io)`) for `SqliteStorage`, `IsolateWorker`, and platform path/storage helpers so `flutter_local_search` compiles and runs seamlessly on **Web** (`dart2js` / `dart2wasm`) using `MemoryStorage` without importing `dart:ffi`, `dart:isolate`, or `path_provider`.
+* **Custom Multi-Field Sorting (`SearchSort`)**:
+  * Added `SearchOptions(sortBy: [...])` with `SearchSort.relevance()` and `SearchSort.field(name, descending: ...)` supporting numeric, boolean, and string/facet fields with `NULLS LAST` semantics, deterministic `docId ASC` tie-breaking, and cursor pagination compatibility.
+* **Accent / Diacritic Folding (`StandardAnalyzer`)**:
+  * Added `normalizeDiacritics` (`StandardAnalyzer.foldDiacritics`) covering Latin-1 Supplement and Latin Extended-A characters (e.g. `"café"` ↔ `"cafe"`, `"résumé"` ↔ `"resume"`, `"naïve"` ↔ `"naive"`, `"Straße"` ↔ `"strasse"`) with a zero-allocation ASCII fast path and analyzer-aware highlighting.
+
 ## 1.1.0
 
 * **Offloaded `fromJsonList` & `strings` Serialization**:
