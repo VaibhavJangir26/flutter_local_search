@@ -1,3 +1,5 @@
+import 'search_sort.dart';
+
 /// Query execution configuration options.
 class SearchOptions {
   /// Whether to enable typo-tolerant fuzzy matching (Damerau-Levenshtein distance).
@@ -37,6 +39,10 @@ class SearchOptions {
   /// stable pagination over changing datasets.
   final String? cursor;
 
+  /// Optional custom sort criteria (e.g., price ascending, rating descending,
+  /// or date newest first). When empty, results sort by BM25F relevance descending.
+  final List<SearchSort> sortBy;
+
   const SearchOptions({
     this.fuzzy = false,
     this.maxEditDistance = 2,
@@ -50,6 +56,7 @@ class SearchOptions {
     this.limit = 20,
     this.offset = 0,
     this.cursor,
+    this.sortBy = const [],
   });
 
   SearchOptions copyWith({
@@ -66,6 +73,7 @@ class SearchOptions {
     int? offset,
     String? cursor,
     bool clearCursor = false,
+    List<SearchSort>? sortBy,
   }) {
     return SearchOptions(
       fuzzy: fuzzy ?? this.fuzzy,
@@ -80,6 +88,7 @@ class SearchOptions {
       limit: limit ?? this.limit,
       offset: offset ?? this.offset,
       cursor: clearCursor ? null : (cursor ?? this.cursor),
+      sortBy: sortBy ?? this.sortBy,
     );
   }
 }

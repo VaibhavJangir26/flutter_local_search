@@ -4,7 +4,7 @@
 [![pub points](https://img.shields.io/pub/points/flutter_local_search)](https://pub.dev/packages/flutter_local_search/score)
 [![pub likes](https://img.shields.io/pub/likes/flutter_local_search)](https://pub.dev/packages/flutter_local_search/score)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/VaibhavJangir26/flutter_local_search/blob/main/LICENSE)
-[![platform](https://img.shields.io/badge/platform-iOS%20%7C%20Android%20%7C%20macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](https://pub.dev/packages/flutter_local_search)
+[![platform](https://img.shields.io/badge/platform-iOS%20%7C%20Android%20%7C%20Web%20%7C%20macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](https://pub.dev/packages/flutter_local_search)
 
 ⚡ **An embedded, offline-first full-text search engine for Flutter and Dart**—with **BM25F relevance ranking**, **typo-tolerant fuzzy search**, **prefix autocomplete**, **exact phrase queries**, **boolean Query DSL**, **live faceted filtering**, **SQLite WAL persistence**, and **background Isolate execution**. Zero backend server, cloud API key, or internet required.
 
@@ -44,7 +44,7 @@ Import it in Dart:
 import 'package:flutter_local_search/flutter_local_search.dart';
 ```
 
-> **Requirements:** Dart `^3.12.0` · Flutter `>=3.29.0` · Supports **Android, iOS, macOS, Windows, and Linux** (plus `MemoryStorage` for pure in-memory & unit tests).
+> **Requirements:** Dart `^3.12.0` · Flutter `>=3.29.0` · Supports **Android, iOS, Web, macOS, Windows, and Linux** (SQLite WAL + background Isolate on native; automatic `MemoryStorage` fallback on Web).
 
 ---
 
@@ -174,7 +174,7 @@ print(res.items); // ['flutter']
 
 ---
 
-## 14 Core Capabilities of flutter_local_search
+## 15 Core Capabilities of flutter_local_search
 
 ### 1. Field-Weighted BM25F Relevance Ranking & Top-K Pruning
 Boost high-signal fields (`SearchField.text(p.name, weight: 3.0)`) above body/description fields (`weight: 1.0`). Uses precomputed IDF multipliers, a bounded `O(N log K)` Top-K min-heap for fast pagination on broad queries, and persisted field-length normalization stats across restarts.
@@ -308,13 +308,14 @@ if (page1.hasMore) {
 }
 ```
 
-### 13. Optional English Stemming & Synonym Expansion (`StandardAnalyzer`)
-Improve search recall without relying only on fuzzy typos by enabling inflection normalization (`"running"` → `"run"`, `"batteries"` ↔ `"battery"`) and position-preserving synonyms (`"notebook"` matching `"laptop"` even inside exact phrase queries):
+### 13. Optional Stemming, Diacritic Folding & Synonym Expansion (`StandardAnalyzer`)
+Improve international and English search recall without relying only on fuzzy typos by enabling accent folding (`"café"` ↔ `"cafe"`, `"résumé"` ↔ `"resume"`), inflection stemming (`"running"` → `"run"`, `"batteries"` ↔ `"battery"`), and position-preserving synonyms (`"notebook"` matching `"laptop"` even inside exact phrase queries):
 
 ```dart
 final smartSearch = FlutterLocalSearch<Product>(
   indexName: 'smart_catalog',
   analyzer: const StandardAnalyzer(
+    normalizeDiacritics: true,
     enableStemming: true,
     synonyms: {
       'laptop': ['notebook', 'ultrabook'],
@@ -325,7 +326,22 @@ final smartSearch = FlutterLocalSearch<Product>(
 );
 ```
 
-### 14. Built-In Reactive & Empty-State Flutter Widgets
+### 14. Custom Multi-Field Sorting (`SearchSort`)
+Switch smoothly between relevance ranking and structured sorting (price low→high, newest, rating, or alphabetical) with `NULLS LAST` semantics and deterministic tie-breaking:
+
+```dart
+final sorted = await search.search(
+  'phone',
+  options: SearchOptions(
+    sortBy: [
+      SearchSort.field('inStock', descending: true),
+      SearchSort.field('price', descending: false),
+    ],
+  ),
+);
+```
+
+### 15. Built-In Reactive & Empty-State Flutter Widgets
 Handles loading states, empty searches, and filter resets out of the box—or check `response.isEmpty` / `response.isNotEmpty` in your own UI:
 
 ```dart
@@ -354,7 +370,7 @@ LocalSearchResultBuilder<Product>(
 |-----------------------------------------|---|---|
 | **SQLite WAL + Isolate** *(default)*    | `FlutterLocalSearch(..., useIsolate: true)` | Production Flutter apps, persistence across restarts |
 | **SQLite WAL (Direct)**                 | `customDbPath: '/path/to/idx.db', useIsolate: false` | Single-isolate CLI scripts or custom storage path |
-| **In-Memory (`MemoryStorage`)**         | `storage: MemoryStorage(), useIsolate: false` | Ephemeral session search, unit tests, zero disk I/O |
+| **In-Memory (`MemoryStorage`)**         | `storage: MemoryStorage(), useIsolate: false` | Flutter Web (automatic fallback), ephemeral sessions, tests |
 
 ---
 
